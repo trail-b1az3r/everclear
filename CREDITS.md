@@ -1,5 +1,17 @@
 # Credits
 
+everclear is AMER for the GTX 1080 / 1080 Ti on Linux.
+
+## everclear
+
+- **[MorizBrasco/amer](https://github.com/MorizBrasco/amer)** (GNU GPL v3.0): the base of this fork.
+- **[CheatoOfficial/pascalvodka](https://github.com/CheatoOfficial/pascalvodka)** (GNU GPL v3.0): the GTX 10 port this fork carries (commits `e99ea69`, `c9ea157`, `10a254a`) and the Linux scripts, adapted.
+- **[cicicitroen/pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10)** (GNU GPL v3.0), by cicicitroen and contributors: the GTX 10 pack, its mesh-shader proxy (`third-party/meshemu/d3d12.dll`), the ambient stand-in and the Pascal fixes.
+- **meshemu**, by JamieTheAnything: the mesh-shader emulation the proxy is built from (see `third-party/meshemu/meshemu/README.md` and `THIRD_PARTY_NOTICES.md`).
+- **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (GNU GPL v3.0): the base PascalVODKA ports onto; XiRIseven (#204) and LarpCity for the original Proton launch flow.
+
+## AMER
+
 AMER is built on top of the work of upstream developers and community contributors. Full credit goes to all projects and authors listed below.
 
 ## Upstream

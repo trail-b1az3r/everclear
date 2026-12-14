@@ -1,0 +1,67 @@
+name: Build everclear
+
+# Builds larp.exe (the Windows layer that runs on Linux through Proton) on a
+# Windows runner, which has MSVC and the Windows SDK's dxc for the shader
+# replacements, and packages it with the meshemu proxy and the Linux scripts.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build larp.exe and the shader replacements
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+        run: cargo build --locked --release --bin larp
+      - name: Package for Linux (Proton)
+        shell: pwsh
+        run: |
+          $dist = 'dist/everclear'
+          New-Item -ItemType Directory -Force -Path $dist, "$dist/tools" | Out-Null
+          Copy-Item target/release/larp.exe, third-party/meshemu/d3d12.dll, ambient-live.txt, LICENSE, README.md, CREDITS.md $dist
+          Copy-Item -Recurse third-party/meshemu/meshemu "$dist/meshemu"
+          Copy-Item third-party/meshemu/meshemu/tools/meshemu-conv.exe, third-party/meshemu/meshemu/tools/dxcompiler.dll, third-party/meshemu/meshemu/tools/meshemu-conv-licenses.txt "$dist/tools"
+          Copy-Item -Recurse target/shader-replace "$dist/shader-replace"
+          Copy-Item -Recurse linux "$dist/linux"
+          Remove-Item -Recurse -Force "$dist/linux/tests"
+          if (-not (Get-ChildItem "$dist/shader-replace" -Filter *.dxil)) { throw 'no compiled shader replacements' }
+          if (-not (Get-ChildItem "$dist/shader-replace/rt-miss" -Filter *.dxil)) { throw 'no miss forms for GTX 10' }
+          Push-Location dist
+          tar -czf everclear-linux.tar.gz everclear
+          (Get-FileHash -Algorithm SHA256 everclear-linux.tar.gz).Hash.ToLower() + '  everclear-linux.tar.gz' | Out-File -Encoding ascii SHA256SUMS.txt
+          Pop-Location
+      - uses: actions/upload-artifact@v4
+        with:
+          name: everclear-linux
+          path: |
+            dist/everclear-linux.tar.gz
+            dist/SHA256SUMS.txt
+
+  linux-scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check shell scripts
+        run: |
+          for script in linux/*.sh linux/tests/*.sh; do bash -n "$script"; done
+          shellcheck -x linux/*.sh linux/tests/*.sh
+      - name: Test the launcher without a game, GPU or network
+        run: bash linux/tests/launcher.sh
