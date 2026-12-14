@@ -4,6 +4,7 @@
 # shellcheck shell=bash
 
 die() { printf 'everclear: %s\n' "$*" >&2; exit 1; }
+note() { printf 'everclear: %s\n' "$*" >&2; }
 
 linux_path() {
     local path
@@ -75,6 +76,24 @@ gtx_1080_present() {
     return 1
 }
 
+# Pascal's last driver branch is 580 (Arch: nvidia-580xx-dkms from the AUR);
+# 590 and later dropped GTX 10 cards. GE-Proton uses ntsync by itself when the
+# kernel has it (6.14+, module ntsync). Both only print a note.
+pascal_notes() {
+    local version major
+    version=$(sed -n 's/.*Kernel Module[^0-9]*\([0-9][0-9]*\)\..*/\1/p' \
+        "${EVERCLEAR_NVIDIA_VERSION:-/proc/driver/nvidia/version}" 2>/dev/null | head -n1) || true
+    major=${version:-0}
+    if ((major == 0)); then
+        note 'The NVIDIA driver is not loaded. GTX 10 cards need the 580 branch (on Arch: nvidia-580xx-dkms).'
+    elif ((major < 580)); then
+        note "NVIDIA driver $major is older than 580, the last branch for GTX 10 cards. vkd3d-proton works best on the newest driver."
+    fi
+    if [[ $runner == proton && ! -e ${EVERCLEAR_NTSYNC_DEV:-/dev/ntsync} ]]; then
+        note 'ntsync is off, so Proton uses its older sync. Load it with: sudo modprobe ntsync (kernel 6.14 or newer).'
+    fi
+}
+
 matches_hash() {
     local digest
     [[ -f $1 && -r $1 ]] || return 1
@@ -84,6 +103,8 @@ matches_hash() {
 
 find_proton() {
     local steam candidate
+    # umu-run downloads and keeps the newest GE-Proton for this one value.
+    if [[ ${PROTONPATH:-} == GE-Proton ]]; then printf 'GE-Proton\n'; return; fi
     if [[ -n ${PROTONPATH:-} ]]; then
         [[ -f $PROTONPATH/proton && -x $PROTONPATH/proton ]] ||
             die "PROTONPATH must name an installed Proton directory containing executable proton: $PROTONPATH"
@@ -99,7 +120,7 @@ find_proton() {
         done < <(printf '%s\n' "$steam"/compatibilitytools.d/GE-Proton* | sort -Vr
                  printf '%s\n' "$steam/steamapps/common/Proton - Experimental")
     done
-    die 'Install GE-Proton or Proton Experimental and set PROTONPATH to its directory.'
+    die 'Install GE-Proton (or Proton Experimental) and set PROTONPATH to its directory, or set PROTONPATH=GE-Proton to let umu-run download the newest.'
 }
 
 # An x86 DLL in the 64-bit search path can have the expected name. Verify
@@ -179,6 +200,7 @@ preflight() {
             matches_hash "$WINEPREFIX/pfx/drive_c/windows/system32/d3dcompiler_47.dll" "$compiler_sha" ||
             die 'Missing Microsoft shader compiler. Run bash linux/setup.sh --install-compiler.'
     fi
+    pascal_notes
 }
 
 # Make non-home drives visible inside the Steam runtime container.

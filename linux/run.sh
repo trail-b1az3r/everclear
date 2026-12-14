@@ -68,6 +68,10 @@ for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_
     export "$key=$mapped"
 done
 export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
+# vkd3d-proton's own NVIDIA speed hack. It is marked unsafe, so it is opt-in.
+if [[ ${EVERCLEAR_NV_SPEEDHACK:-0} == 1 ]]; then
+    VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}force_static_cbv"
+fi
 # DXVK's DXGI shows an NVIDIA card as AMD unless told otherwise; the layer
 # checks for a GTX 1080 / 1080 Ti by its ids (and its name as a fallback).
 export DXVK_CONFIG="${DXVK_CONFIG:+$DXVK_CONFIG; }dxgi.hideNvidiaGpu = False"
@@ -96,6 +100,7 @@ if ((print_env)); then
     printf 'Runner=%s\nWINEPREFIX=%s\nLARP_DATA_DIR=%s\nLARP_CACHE_DIR=%s\nLARP_SHADER_REPLACE=%s\n' \
         "$runner" "$WINEPREFIX" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" "$LARP_SHADER_REPLACE"
     if [[ $runner == proton ]]; then printf 'PROTONPATH=%s\n' "$PROTONPATH"; fi
+    printf 'VKD3D_CONFIG=%s\n' "$VKD3D_CONFIG"
     if [[ -n ${LARP_FSR_PATH:-} ]]; then printf 'LARP_FSR_PATH=%s\n' "$LARP_FSR_PATH"; fi
     printf '%q ' "${cmd[@]}"
     printf '\n'

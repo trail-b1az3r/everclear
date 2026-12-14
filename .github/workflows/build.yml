@@ -65,3 +65,5 @@ jobs:
           shellcheck -x linux/*.sh linux/tests/*.sh
       - name: Test the launcher without a game, GPU or network
         run: bash linux/tests/launcher.sh
+      - name: Test the Portal benchmark with fake Steam and MangoHud
+        run: bash linux/tests/bench.sh

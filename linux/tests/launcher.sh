@@ -114,6 +114,21 @@ env -u PROTONPATH bash "$run" --print-env --config > "$scratch/discovered"
 grep -Fxq "PROTONPATH=$steam/compatibilitytools.d/GE-Proton11-17" "$scratch/discovered"
 bash "$run" --print-env "$game" > "$scratch/env"
 grep -Fq 'LARP_SHADER_REPLACE=Z:' "$scratch/env"
+grep -Fxq 'VKD3D_CONFIG=pipeline_library_app_cache' "$scratch/env"
+EVERCLEAR_NV_SPEEDHACK=1 bash "$run" --print-env "$game" > "$scratch/env"
+grep -Fxq 'VKD3D_CONFIG=pipeline_library_app_cache,force_static_cbv' "$scratch/env"
+PROTONPATH=GE-Proton bash "$run" --print-env --config > "$scratch/env"
+grep -Fxq 'PROTONPATH=GE-Proton' "$scratch/env"
+# The Pascal notes: driver branch and ntsync. They never stop a launch.
+printf 'NVRM version: NVIDIA UNIX x86_64 Kernel Module  575.64.05  Tue Jul 1 2025\n' > "$scratch/nvver"
+EVERCLEAR_NVIDIA_VERSION="$scratch/nvver" EVERCLEAR_NTSYNC_DEV="$scratch/absent" \
+    bash "$run" --print-env --config > /dev/null 2> "$scratch/notes"
+grep -Fq 'driver 575 is older than 580' "$scratch/notes"
+grep -Fq 'modprobe ntsync' "$scratch/notes"
+printf 'NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.105.08  Wed Oct 29 2025\n' > "$scratch/nvver"
+EVERCLEAR_NVIDIA_VERSION="$scratch/nvver" EVERCLEAR_NTSYNC_DEV="$scratch/nvver" \
+    bash "$run" --print-env --config > /dev/null 2> "$scratch/notes"
+[[ ! -s $scratch/notes ]] || { cat "$scratch/notes"; exit 1; }
 reject 'Do not forward --execute' bash "$run" --dry-run "$game" -- --console series-s --execute
 reject 'Do not forward --execute' bash "$run" --dry-run "$game" -- --execute=true
 reject 'missing or unreadable' bash "$run" "$scratch/absent"

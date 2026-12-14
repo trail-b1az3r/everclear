@@ -46,6 +46,56 @@ anything.
   night scenes go black around lights, look for `passed over` in the log: a missing
   `shader-replace/rt-miss/` file drops its pass.
 
+## GE-Proton on the GTX 1080
+
+- **Driver:** NVIDIA's 590 driver dropped GTX 10 cards, so the 580 branch is the last one
+  for them. On Arch that is `nvidia-580xx-dkms` from the AUR (`yay -S nvidia-580xx-dkms`, after
+  removing `nvidia`, `nvidia-lts` or `nvidia-dkms`). The launcher notes a missing or older driver.
+- **Which Proton:** `run.sh` takes the newest `GE-Proton*` in Steam's `compatibilitytools.d`.
+  `PROTONPATH=GE-Proton` has umu-run download and use the newest GE-Proton instead, and
+  `PROTONPATH=/path/to/GE-Protonxx-yy` pins one.
+- **Newer isn't always faster here:** vkd3d-proton (D3D12 in GE-Proton) recommends NVIDIA's
+  595 drivers or newer, which GTX 10 cards can't get. Benchmark two GE-Proton versions with the
+  Portal: Revolution script below and pin the faster one.
+- **ntsync:** GE-Proton uses it by itself when the kernel has it (6.14 or newer). Load it with
+  `sudo modprobe ntsync`, and at every boot with
+  `echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf`. `PROTON_NO_NTSYNC=1` turns it off
+  for a comparison. The launcher notes when `/dev/ntsync` is missing.
+- **Wayland:** `PROTON_ENABLE_WAYLAND=1` uses Wine's Wayland driver instead of XWayland.
+- **NVIDIA speed hack:** `EVERCLEAR_NV_SPEEDHACK=1` adds vkd3d-proton's `force_static_cbv`. Its
+  authors call it unsafe and say the gain may be small or none, so it is off by default.
+- **Shader cache:** players report NVIDIA's driver clearing its shader cache, which brings back
+  stutter. Their fix, not documented by NVIDIA, is setting `__GL_SHADER_DISK_CACHE_SIZE=10737418240`
+  and `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1` for every program (in `/etc/environment`), since
+  NVIDIA says a size set for one program is undone by the next one that runs without it.
+
+## Benchmark with Portal: Revolution
+
+`linux/bench-portal.sh` runs Portal: Revolution (Steam app 601360, on Proton since it dropped
+its native build) several times per settings profile and logs frame times with MangoHud.
+
+1. Install MangoHud (`sudo pacman -S mangohud`) and pick GE-Proton for the game in Steam
+   (Properties > Compatibility).
+2. Set the game's launch options in Steam to
+   `/full/path/to/everclear/linux/bench-wrap.sh %command%`. Outside a benchmark it starts the
+   game unchanged.
+3. For repeatable runs, record a demo once: in the game's console, `record bench`, play about
+   two minutes, then `stop`. (These are Source engine console commands; check them in
+   Strata Source.)
+4. Run it with Steam open:
+
+```bash
+bash linux/bench-portal.sh -- +timedemo bench
+bash linux/bench-portal.sh --runs 5 --profile 'nvapi=PROTON_ENABLE_NVAPI=1' -- +timedemo bench
+```
+
+Built-in profiles: `default`, `no-ntsync` (`PROTON_NO_NTSYNC=1`) and `wayland`
+(`PROTON_ENABLE_WAYLAND=1`); add your own with `--profile` and use `--only` to skip the built-in
+ones. Each run waits `--warmup` seconds (45) for loading, logs `--duration` seconds (60), then
+closes the game. It prints the average fps, the 1% and 0.1% lows and the Proton each run used,
+and keeps `results.tsv` and the MangoHud logs in `~/.local/share/everclear/bench/`. To compare
+GE-Proton versions, switch the version in Steam and run it again.
+
 ## Paths
 
 Saves go to `~/.local/share/everclear/data`, the prefix to `~/.local/share/everclear/proton`
@@ -79,7 +129,7 @@ bash linux/build.sh
 The output goes to `target/x86_64-pc-windows-msvc/release/` (with the proxy, `meshemu/`
 and `ambient-live.txt` copied beside `larp.exe`) and the shaders to `target/shader-replace/`.
 Run the same setup and run commands from the checkout root. `bash linux/tests/launcher.sh`
-tests the scripts offline.
+and `bash linux/tests/bench.sh` test the scripts offline.
 
 Credits: the scripts are adapted from PascalVODKA's, which come from XiRIseven (#204) and
 LarpCity.

@@ -57,6 +57,10 @@ bash linux/setup.sh --check
 bash linux/run.sh "/path/to/your/title"
 ```
 
+GTX 10 cards need NVIDIA's 580 driver branch (`nvidia-580xx-dkms` on Arch). The GE-Proton
+settings that matter for the GTX 1080, and a Portal: Revolution benchmark for comparing them,
+are in [linux/README.md](linux/README.md#ge-proton-on-the-gtx-1080).
+
 ## Building from source
 
 On Windows (what the CI does): Rust 1.98.1, MSVC and the Windows SDK (its `dxc.exe`
