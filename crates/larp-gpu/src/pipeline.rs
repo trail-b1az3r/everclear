@@ -86,6 +86,9 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A compute program's part in the stand-in for the indirect light
+    /// (`crate::ambient`), by its name in the container.
+    pub(crate) ambient: Option<crate::ambient::Role>,
     /// Its translation that reads every table constant view through the lists
     /// ([`Shader::lists_translated`]).
     lists: OnceLock<Option<Translated>>,
@@ -142,6 +145,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 quad: OnceLock::new(),
                 lists: OnceLock::new(),
                 pruned: Mutex::new(HashMap::new()),
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
             })
         })
         .clone()
@@ -610,6 +614,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        ambient: None,
         lists: OnceLock::new(),
         pruned: Mutex::new(HashMap::new()),
     }))
@@ -1042,19 +1047,51 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Shader hashes skipped while the title runs (`skip=` in `LARP_AMBIENT_LIVE`,
+/// for measuring what a program costs): draws and dispatches of pipelines with
+/// one of them are dropped, as with `LARP_SKIP_PIPELINES`.
+static LIVE_SKIPS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+static LIVE_SKIPS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets the live skips from `skip=`'s value (an empty one clears them).
+pub(crate) fn set_live_skips(value: &str) {
+    let hashes = parse_skip_hashes(value);
+    let n = hashes.len();
+    *LIVE_SKIPS.write().unwrap_or_else(|e| e.into_inner()) = hashes;
+    LIVE_SKIPS_ON.store(n > 0, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(n, "pipelines skipped live (skip= in LARP_AMBIENT_LIVE): updated");
+}
+
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let mut hashes = parse_skip_hashes(&value);
+        // GTX 10: the pack's `LARP_LEAVE_OUT` list (the heaviest mesh
+        // programs: trees, trails and their shadows) drops their draws the
+        // same way.
+        let leave_out = std::env::var("LARP_LEAVE_OUT").unwrap_or_default();
+        hashes.extend(parse_skip_hashes(&leave_out.replace("0x", "")));
+        if !leave_out.is_empty() {
+            tracing::info!(n = hashes.len(), "pipelines skipped: LARP_SKIP_PIPELINES and LARP_LEAVE_OUT");
+        }
+        hashes
     });
-    if hashes.is_empty() {
-        return None;
+    if !hashes.is_empty()
+        && let Some(shader) = shaders.iter().find(|shader| hashes.contains(&shader.hash))
+    {
+        return Some(shader.hash.as_str());
     }
-    shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    // GTX 10: the compute programs that hang a GTX 10 card under the mesh
+    // shader patch (TEX LAYOUT, DEVICE_HUNG); `LARP_PASCAL_HANGS=1` keeps them.
+    if let Some(shader) = shaders.iter().find(|shader| crate::meshemu::pascal_left_out(&shader.hash)) {
+        return Some(shader.hash.as_str());
+    }
+    if LIVE_SKIPS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        let live = LIVE_SKIPS.read().unwrap_or_else(|e| e.into_inner());
+        return shaders.iter().find(|shader| live.contains(&shader.hash)).map(|shader| shader.hash.as_str());
+    }
+    None
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
@@ -1364,6 +1401,13 @@ mod created;
 pub(crate) mod host;
 mod known;
 mod make;
+
+/// For the hitch line (`LARP_HITCH_MS`): pipelines made on a title thread
+/// that waited for them, and host pipelines made at all, since the start.
+pub(crate) fn hitch_counters() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (make::MADE_HERE.load(Relaxed), blobs::MADE.load(Relaxed))
+}
 mod manifest;
 pub(crate) mod samplers;
 
@@ -1930,6 +1974,7 @@ mod stream_tests {
             translated: cell,
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
+            ambient: None,
             lists: OnceLock::new(),
             pruned: Mutex::new(HashMap::new()),
         };

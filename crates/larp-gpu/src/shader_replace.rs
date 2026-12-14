@@ -173,6 +173,10 @@ struct File {
     /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
     /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
     counted: Option<Box<File>>,
+    /// Its miss form (`rt-miss/`, built with `-D LARP_RT_MISS=1`): the same
+    /// program with every trace a miss and no structure bound, taken in its
+    /// place under `LARP_RT_MISS=1` (GTX 1080 / 1080 Ti). Ported from PascalVODKA.
+    miss: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -231,6 +235,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "nvidia-od/heap-2097152",
         "rt-counts",
         "rt-counts/heap-2097152",
+        "rt-miss",
+        "rt-miss/heap-2097152",
     ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -597,6 +603,24 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
                     .map(Box::new);
             file.counted = Some(Box::new(counted));
         }
+        // The miss form: no structure views, no heap structures, and refused
+        // if its container still binds a structure.
+        let missed = |path: &Path, label: &str, refused: &mut u64| {
+            let mut m = load_variant(path, file, label, refused)?;
+            if m.bindings.iter().any(|b| b.structure) {
+                *refused += 1;
+                tracing::warn!(file = %path.display(), "{label} shader replacement refused: it binds a structure");
+                return None;
+            }
+            m.views.clear();
+            m.heap = false;
+            Some(m)
+        };
+        if let Some(mut m) = missed(&dir.join("rt-miss").join(&fname), "miss form", refused) {
+            m.wide = missed(&dir.join("rt-miss").join("heap-2097152").join(&fname), "miss form wide", refused)
+                .map(Box::new);
+            file.miss = Some(Box::new(m));
+        }
     }
 }
 
@@ -813,6 +837,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         counted: None,
+        miss: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1156,6 +1181,22 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
     } else {
         o3_variant?
+    };
+    // GTX 10: `LARP_RT_MISS=1` (cards below ray-tracing tier 1.1): a
+    // replacement that traces structures would be refused by the host and its
+    // dispatches dropped; the translation, whose queries all miss, is used instead.
+    // Its miss form, when the folder has one, is taken in its place (every trace
+    // a miss, no structure bound): it matters for programs that do not translate
+    // (the light shadow passes' CS_TraceShadowRays_*), whose output would else stay unwritten.
+    let file = if larp_shader::emit::sites::missed() && (!file.views.is_empty() || file.heap) {
+        let Some(m) = base.miss.as_deref().and_then(pick_heap_variant) else {
+            tracing::info!(hash, stage, "shader replacement passed over: it traces structures, LARP_RT_MISS=1 (the translation's queries miss)");
+            return None;
+        };
+        tracing::info!(hash, stage, "shader replacement: miss form (LARP_RT_MISS=1: every trace misses)");
+        m
+    } else {
+        file
     };
     if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
         REFUSED.fetch_add(1, Relaxed);

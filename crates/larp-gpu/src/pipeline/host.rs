@@ -1064,7 +1064,11 @@ impl HostPipeline {
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+            return refuse(
+                "the host GPU has no mesh shaders (or no shader model 6.6); on a GTX 1080 / 1080 Ti put the mesh \
+                 shader patch's d3d12.dll and its meshemu folder beside larp.exe",
+                shaders,
+            );
         }
         let can_fallback =
             !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
@@ -2426,6 +2430,7 @@ mod direct_tests {
                 translated: translated(host),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                ambient: None,
                 lists: translated(lists),
                 pruned: std::sync::Mutex::new(HashMap::new()),
             })

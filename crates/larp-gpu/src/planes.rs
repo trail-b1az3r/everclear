@@ -95,6 +95,13 @@ pub fn ask_exposure(ev: f64) {
     EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
+/// GTX 10 port: the light stand-in's `evsoft=` (ambient-live.txt) set the
+/// shoulder of larp's raised exposure; this layer's exposure offset has no
+/// shoulder, so it is accepted and ignored.
+pub(crate) fn set_exposure_soft_live(spec: &str) {
+    let _ = spec;
+}
+
 /// Current exposure offset in EV.
 pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))

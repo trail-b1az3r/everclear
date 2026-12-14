@@ -615,6 +615,15 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
                                    float tmax, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
 {
     ShadowRaysHit h = shadow_rays_miss(tmax);
+#ifdef LARP_RT_MISS
+    // The miss form (`rt-miss/<hash>.compute.dxil`, built with -D LARP_RT_MISS=1 by apps/larp/build.rs)
+    // for cards below ray-tracing tier 1.1 (GTX 1080 / 1080 Ti), which make no structures. Every ray
+    // misses, as the translation's queries do there, so the light is unshadowed by geometry instead of
+    // the pass being dropped (these programs do not translate; without them the shadow-mask atlas the
+    // tiled lighting reads is never written and every local light reads as shadowed). Ported from
+    // PascalVODKA 10a254a. No query is compiled in, so the container binds no structure.
+    return h;
+#endif
     float t0 = max(tmin, 0.0f);
     if (!(t0 < tmax) || isnan(tmin) || any(isnan(origin)) || any(isnan(direction)))
     {

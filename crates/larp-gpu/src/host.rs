@@ -3307,6 +3307,8 @@ pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
         Ok(host) => {
+            // everclear runs on a GTX 1080 or GTX 1080 Ti and nothing else.
+            require_gtx_1080(&host);
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
             note_native_16bit(&host.device);
@@ -3494,9 +3496,75 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
 /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
+/// The PCI device ids everclear runs on (vendor 0x10de): GTX 1080 (desktop,
+/// laptop, laptop Max-Q) and GTX 1080 Ti.
+const GTX_1080_IDS: [u32; 4] = [0x1b80, 0x1ba0, 0x1be0, 0x1b06];
+
+/// Whether a card is a GTX 1080 or GTX 1080 Ti: by its PCI ids, or by its
+/// name when the DXGI layer reports other ids (DXVK under Proton hides an
+/// NVIDIA card as AMD unless NVAPI is on; the name is kept).
+fn is_gtx_1080(vendor: u32, device: u32, name: &str) -> bool {
+    if vendor == 0x10de && GTX_1080_IDS.contains(&device) {
+        return true;
+    }
+    let name = name.to_ascii_lowercase();
+    name.contains("gtx 1080")
+}
+
+/// Leaves with [`EXIT_UNSUPPORTED_GPU`] unless the host adapter is a GTX 1080
+/// or GTX 1080 Ti.
+fn require_gtx_1080(host: &Host) {
+    let desc = host.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok());
+    let Some(desc) = desc else {
+        tracing::warn!("host device: the adapter is not named by the system; cannot check for a GTX 1080 / 1080 Ti");
+        return;
+    };
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..end]);
+    if is_gtx_1080(desc.VendorId, desc.DeviceId, name.trim()) {
+        tracing::info!(card = name.trim(), "host device: GTX 1080 / 1080 Ti");
+        return;
+    }
+    tracing::error!(
+        "everclear runs only on an NVIDIA GeForce GTX 1080 or GTX 1080 Ti; this card is {} (vendor {:#06x}, device {:#06x}). \
+         Use amer or LarpCity's builds for other cards.",
+        name.trim(),
+        desc.VendorId,
+        desc.DeviceId,
+    );
+    if cfg!(test) {
+        panic!("host device is not a GTX 1080 / 1080 Ti");
+    }
+    std::process::exit(EXIT_UNSUPPORTED_GPU);
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_gtx_1080_or_1080_ti_runs() {
+    assert!(is_gtx_1080(0x10de, 0x1b80, "NVIDIA GeForce GTX 1080"));
+    assert!(is_gtx_1080(0x10de, 0x1b06, "NVIDIA GeForce GTX 1080 Ti"));
+    assert!(is_gtx_1080(0x1002, 0x67df, "NVIDIA GeForce GTX 1080 Ti"));
+    assert!(!is_gtx_1080(0x10de, 0x1b02, "NVIDIA TITAN Xp"));
+    assert!(!is_gtx_1080(0x10de, 0x1b81, "NVIDIA GeForce GTX 1070"));
+    assert!(!is_gtx_1080(0x10de, 0x2684, "NVIDIA GeForce RTX 4090"));
+    assert!(!is_gtx_1080(0x1002, 0x744c, "AMD Radeon RX 7900 XTX"));
+}
+
 fn require_shader_caps(device: &ID3D12Device) {
-    let barycentrics = barycentrics_supported(device);
-    let mesh_shaders = mesh_shaders_supported(device);
+    let mut barycentrics = barycentrics_supported(device);
+    let mut mesh_shaders = mesh_shaders_supported(device);
+    // Pascal (everclear's only cards) has neither. Its barycentric reads are
+    // lowered by the translator, and the meshemu proxy (`d3d12.dll` beside
+    // larp.exe) turns mesh draws into vertex draws: without the proxy the
+    // world draws mostly empty, so that is still refused.
+    if barycentrics == Some(false) {
+        tracing::warn!("host device: no SV_Barycentrics (GTX 10); programs that read them are lowered or dropped");
+        barycentrics = Some(true);
+    }
+    if mesh_shaders == Some(false) && crate::meshemu::patch() {
+        tracing::info!("host device: no mesh shaders (GTX 10); the meshemu proxy converts mesh draws");
+        mesh_shaders = Some(true);
+    }
     match required_shader_caps(barycentrics, mesh_shaders) {
         RequiredShaderCaps::Supported => {}
         RequiredShaderCaps::Unknown {
@@ -3718,16 +3786,19 @@ fn ray_queries_partial(wine: bool) -> String {
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
-    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
+    // GTX 10 has no DXR tier 1.1: the substituted sites miss (`LARP_RT_MISS`,
+    // set when the device was made) and the shadow passes use their miss forms,
+    // so running without ray tracing is the normal case here, not a refusal.
+    match ray_queries(tier, true) {
         RayQueries::Supported => {}
         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
         RayQueries::Unknown => {
             tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
         }
-        RayQueries::AllowedWithout => tracing::warn!(
+        RayQueries::AllowedWithout => tracing::info!(
             tier = %tier_text(tier.unwrap_or(0)),
-            "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off and its work is \
-             dropped; expect stalls or a crash in 3D scenes"
+            "host device: no DXR (GTX 10): host ray tracing is off; the substituted sites miss and the \
+             shadow passes use their miss forms"
         ),
         RayQueries::Refused => {
             // The log is the process' stderr, so this one line reaches both.
@@ -4091,6 +4162,26 @@ fn create() -> windows::core::Result<Host> {
         }
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
+        // A device below ray-tracing tier 1.1 cannot run the substituted sites' RayQuery, and
+        // a refused replacement drops the pass that writes the lighting. Tell the translator:
+        // the sites then miss, as `LARP_RT_MISS=1` makes them, instead of being dropped.
+        {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            // SAFETY: a plain query into a struct of its size.
+            let asked = unsafe {
+                device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS5,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+            larp_shader::emit::sites::set_host_no_rt(tier < D3D12_RAYTRACING_TIER_1_1.0);
+            tracing::info!(
+                tier = format_args!("{}.{}", tier / 10, tier % 10),
+                "host device: ray-tracing tier (below 1.1: the substituted sites miss)"
+            );
+        }
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -13602,6 +13693,50 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            // Pack GTX10: what the list held, to name the invalid command
+            // (with LARP_D3D12_DRED=1 every command, or every title program,
+            // is noted).
+            {
+                let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+                let pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                // SAFETY: a plain query of our list.
+                let kind = unsafe { self.list.GetType() }.0;
+                tracing::error!(commands = notes.len(), kind, "list that did not close: pipelines {pipelines:?}");
+                // Pack GTX10: whose DispatchMesh (slot 79) the list calls: D3D12Core.dll
+                // rather than meshemu's d3d12.dll is a list meshemu did not hook.
+                {
+                    use windows_sys::Win32::System::LibraryLoader::{
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+                        GetModuleHandleExW,
+                    };
+                    let name = |p: *const std::ffi::c_void| -> String {
+                        let mut m = std::ptr::null_mut();
+                        // SAFETY: a lookup of the module holding the address.
+                        if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, p.cast(), &mut m) } == 0 {
+                            return format!("{p:?}");
+                        }
+                        let mut buf = [0u16; 260];
+                        // SAFETY: a buffer of its size.
+                        let n = unsafe { GetModuleFileNameW(m, buf.as_mut_ptr(), 260) } as usize;
+                        format!("{}+{:#x}", String::from_utf16_lossy(&buf[..n]), p as usize - m as usize)
+                    };
+                    let slots = |raw: *mut std::ffi::c_void| -> String {
+                        // SAFETY: a live COM object: its first word is its vtable.
+                        let vt = unsafe { *(raw as *const *const *const std::ffi::c_void) };
+                        // SAFETY: a command list vtable has these slots.
+                        let (s79, s80, s12) = unsafe { (*vt.add(79), *vt.add(80), *vt.add(12)) };
+                        format!("obj {raw:?} vtable {vt:?} DispatchMesh {} Barrier {} DrawInstanced {}", name(s79), name(s80), name(s12))
+                    };
+                    tracing::error!("list that did not close, as held: {}", slots(self.list.as_raw()));
+                    if let Ok(l6) = self.list.cast::<ID3D12GraphicsCommandList6>() {
+                        tracing::error!("list that did not close, as List6: {}", slots(l6.as_raw()));
+                    }
+                }
+                let from = notes.len().saturating_sub(600);
+                for (n, note) in notes.iter().enumerate().skip(from) {
+                    tracing::error!("list that did not close, command {n}: {}", note.0.chars().take(4000).collect::<String>());
+                }
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -14340,7 +14475,15 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if !dred_on() {
-            crate::capture::op(std::ptr::from_ref(self) as usize, what);
+            // Pack GTX10 (diagnostics): LARP_GTX10_NOTES=1 keeps the texts
+            // without markers, for the dump of a list that does not close.
+            if std::env::var_os("LARP_GTX10_NOTES").is_some() {
+                let what = what();
+                crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
+                self.notes.lock().unwrap_or_else(|e| e.into_inner()).push((what, range));
+            } else {
+                crate::capture::op(std::ptr::from_ref(self) as usize, what);
+            }
             return;
         }
         {
@@ -16711,6 +16854,61 @@ impl Headline {
     }
 }
 
+const HITCH_COUNTERS: usize = 8;
+
+/// What a long time between two of the title's presents went to: ms
+/// preparing submissions, ms waiting for the card, ms comparing and copying
+/// back (those three since the last second's line, set to zero there),
+/// title memory copied (ms), then draws, submissions started, pipelines
+/// made on a title thread that waited, host pipelines made.
+fn hitch_read() -> [u64; HITCH_COUNTERS] {
+    let (here, made) = crate::pipeline::hitch_counters();
+    [
+        SUBMISSION_US[0].load(Ordering::Relaxed),
+        SUBMISSION_US[1].load(Ordering::Relaxed),
+        COPY_BACK[0].load(Ordering::Relaxed),
+        PREPARING[0].load(Ordering::Relaxed),
+        crate::draw::drawn(),
+        STARTED.load(Ordering::Relaxed),
+        here,
+        made,
+    ]
+}
+
+/// `LARP_HITCH_MS` (default off): each time between two of the title's
+/// presents at or above this many ms is logged with where its time went;
+/// what is left over (`other`) is outside our submissions: the title's own
+/// threads, our locks, the present.
+fn hitch_line(last: &mut [u64; HITCH_COUNTERS], gap_ms: f64) {
+    static LIMIT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("LARP_HITCH_MS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v > 0.0).unwrap_or(0.0)
+    });
+    if limit <= 0.0 {
+        return;
+    }
+    let now = hitch_read();
+    if gap_ms >= limit {
+        let d: [u64; HITCH_COUNTERS] = std::array::from_fn(|i| now[i].saturating_sub(last[i]));
+        let ms = |us: u64| us as f64 / 1e3;
+        let ours = ms(d[0]) + ms(d[1]) + ms(d[2]);
+        tracing::info!(
+            "hitch: {gap_ms:.1} ms between presents: preparing {:.1} ms (title memory copies {:.1}), waiting for the card {:.1}, \
+             copying back {:.1}, other {:.1}; {} draws, {} submissions, {} pipelines made on a waiting title thread, {} made in all",
+            ms(d[0]),
+            ms(d[3]),
+            ms(d[1]),
+            ms(d[2]),
+            (gap_ms - ours).max(0.0),
+            d[4],
+            d[5],
+            d[6],
+            d[7],
+        );
+    }
+    *last = now;
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -16729,6 +16927,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// [`hitch_read`]'s counters at the present before (`LARP_HITCH_MS`).
+    hitch: [u64; HITCH_COUNTERS],
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -16746,6 +16946,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            hitch: hitch_read(),
             caption: None,
             plots: Plots::new(),
         }
@@ -16794,6 +16995,7 @@ impl Meter {
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            hitch_line(&mut self.hitch, (now - before).as_secs_f64() * 1e3);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -16826,6 +17028,8 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        // Those counters start again from zero: so do the hitch line's marks of them.
+        self.hitch[..4].fill(0);
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
@@ -17114,6 +17318,8 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            // GTX 10: the far-cascade mesh draws LARP_SKIP_SHADOW_MESH left out.
+            crate::draw::shadow_line(frames);
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
