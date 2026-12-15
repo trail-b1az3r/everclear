@@ -55,8 +55,8 @@ anything.
   `PROTONPATH=GE-Proton` has umu-run download and use the newest GE-Proton instead, and
   `PROTONPATH=/path/to/GE-Protonxx-yy` pins one.
 - **Newer isn't always faster here:** vkd3d-proton (D3D12 in GE-Proton) recommends NVIDIA's
-  595 drivers or newer, which GTX 10 cards can't get. Benchmark two GE-Proton versions with the
-  Portal: Revolution script below and pin the faster one.
+  595 drivers or newer, which GTX 10 cards can't get. Compare GE-Proton with Proton 10 using the
+  Portal: Revolution script below, and pin a GE-Proton version with `PROTONPATH` if an older one is faster.
 - **ntsync:** GE-Proton uses it by itself when the kernel has it (6.14 or newer). Load it with
   `sudo modprobe ntsync`, and at every boot with
   `echo ntsync | sudo tee /etc/modules-load.d/ntsync.conf`. `PROTON_NO_NTSYNC=1` turns it off
@@ -71,30 +71,38 @@ anything.
 
 ## Benchmark with Portal: Revolution
 
-`linux/bench-portal.sh` runs Portal: Revolution (Steam app 601360, on Proton since it dropped
-its native build) several times per settings profile and logs frame times with MangoHud.
+`linux/bench-portal.sh` times Portal: Revolution (Steam app 601360) four ways on the GTX 1080
+and logs frame times with MangoHud:
 
-1. Install MangoHud (`sudo pacman -S mangohud`) and pick GE-Proton for the game in Steam
-   (Properties > Compatibility).
-2. Set the game's launch options in Steam to
-   `/full/path/to/everclear/linux/bench-wrap.sh %command%`. Outside a benchmark it starts the
-   game unchanged.
+- **native:** the game's Linux build, started by Steam with no Proton.
+- **ge:** the newest GE-Proton in Steam's `compatibilitytools.d` (or `EVERCLEAR_GE_PROTON`).
+- **proton10:** Valve's Proton 10.0 from Steam's Tools (or `EVERCLEAR_PROTON10`).
+- **everclear:** GE-Proton with everclear's launcher settings (`DXVK_CONFIG`, `VKD3D_CONFIG`,
+  and `force_static_cbv` when `EVERCLEAR_NV_SPEEDHACK=1`). everclear itself runs Xbox titles,
+  so this runner measures its Proton settings, not the larp layer.
+
+1. Install MangoHud (`sudo pacman -S mangohud`) and Proton 10.0 (Steam: Library > Tools).
+2. In Steam, set the game to any Proton (Properties > Compatibility) and its launch options to
+   `/full/path/to/everclear/linux/bench-wrap.sh %command%`. During a benchmark the wrapper swaps
+   in each runner's Proton and gives each its own prefix under
+   `~/.local/share/everclear/bench-prefixes`; outside one it starts the game unchanged.
 3. For repeatable runs, record a demo once: in the game's console, `record bench`, play about
-   two minutes, then `stop`. (These are Source engine console commands; check them in
-   Strata Source.)
-4. Run it with Steam open:
+   two minutes, then `stop`. (These are Source engine console commands; check that Strata
+   Source keeps them.)
+4. Run it from a terminal with Steam open:
 
 ```bash
 bash linux/bench-portal.sh -- +timedemo bench
-bash linux/bench-portal.sh --runs 5 --profile 'nvapi=PROTON_ENABLE_NVAPI=1' -- +timedemo bench
+bash linux/bench-portal.sh --runners ge,proton10 --runs 5 -- +timedemo bench
 ```
 
-Built-in profiles: `default`, `no-ntsync` (`PROTON_NO_NTSYNC=1`) and `wayland`
-(`PROTON_ENABLE_WAYLAND=1`); add your own with `--profile` and use `--only` to skip the built-in
-ones. Each run waits `--warmup` seconds (45) for loading, logs `--duration` seconds (60), then
-closes the game. It prints the average fps, the 1% and 0.1% lows and the Proton each run used,
-and keeps `results.tsv` and the MangoHud logs in `~/.local/share/everclear/bench/`. To compare
-GE-Proton versions, switch the version in Steam and run it again.
+The Proton runners go first. Before the native runs the script stops and asks you to turn off
+Compatibility in Steam; type `s` to skip them. The developers removed the native Linux build in
+August 2025, so Steam may have no Linux files for the current version; the script then skips
+native and says so. Each run waits `--warmup` seconds (45) for loading, logs `--duration`
+seconds (60), then closes the game. It prints the average fps, the 1% and 0.1% lows and the
+Proton each run used, then the median per runner, and keeps `results.tsv` and the MangoHud logs
+in `~/.local/share/everclear/bench/`.
 
 ## Paths
 

@@ -67,14 +67,7 @@ for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_
     mapped=$(wine_path "$path")
     export "$key=$mapped"
 done
-export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
-# vkd3d-proton's own NVIDIA speed hack. It is marked unsafe, so it is opt-in.
-if [[ ${EVERCLEAR_NV_SPEEDHACK:-0} == 1 ]]; then
-    VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}force_static_cbv"
-fi
-# DXVK's DXGI shows an NVIDIA card as AMD unless told otherwise; the layer
-# checks for a GTX 1080 / 1080 Ti by its ids (and its name as a fallback).
-export DXVK_CONFIG="${DXVK_CONFIG:+$DXVK_CONFIG; }dxgi.hideNvidiaGpu = False"
+everclear_proton_env
 # The Pascal profile (from PascalVODKA's Run-Pascal.cmd); each can be overridden.
 export LARP_AMBIENT=${LARP_AMBIENT-0.8} LARP_AMBIENT_ASIDE=${LARP_AMBIENT_ASIDE-1}
 export LARP_SKIP_SHADOW_MESH=${LARP_SKIP_SHADOW_MESH-far}

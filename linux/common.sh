@@ -94,6 +94,19 @@ pascal_notes() {
     fi
 }
 
+# The Proton settings everclear's launcher adds for a GTX 1080. Also used by
+# the benchmark's "everclear" runner.
+everclear_proton_env() {
+    export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
+    # vkd3d-proton's own NVIDIA speed hack. It is marked unsafe, so it is opt-in.
+    if [[ ${EVERCLEAR_NV_SPEEDHACK:-0} == 1 ]]; then
+        VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}force_static_cbv"
+    fi
+    # DXVK's DXGI shows an NVIDIA card as AMD unless told otherwise; the layer
+    # checks for a GTX 1080 / 1080 Ti by its ids (and its name as a fallback).
+    export DXVK_CONFIG="${DXVK_CONFIG:+$DXVK_CONFIG; }dxgi.hideNvidiaGpu = False"
+}
+
 matches_hash() {
     local digest
     [[ -f $1 && -r $1 ]] || return 1
