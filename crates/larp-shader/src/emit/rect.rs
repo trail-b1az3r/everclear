@@ -18,10 +18,10 @@
 //! space and on the screen, whatever the interpolation mode); three that
 //! differ in w, or are not such corners, stay the triangle they make.
 //!
-//! Flat values are the first vertex's: both triangles start with it (the
-//! halves on either side of the diagonal through it, turning as the three
-//! vertices do), which is the vertex the host takes a flat input from, and
-//! the fourth vertex's integer outputs are the first vertex's.
+//! The strip keeps the diagonal through the first input and the winding
+//! of both halves. Its flat values are copied from the first input.
+//! Pixel shaders using barycentrics or per-vertex inputs keep the two
+//! separate triangles since those shaders observe the vertex order.
 //!
 //! shortcut: that the console takes a rectangle's flat values from its
 //! first vertex follows from the hardware's provoking-vertex setting for
@@ -50,7 +50,7 @@ const MAX_SCALARS: u32 = 1024;
 pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
     let sig = |c: &Container<'_>, fourcc| -> Result<Vec<SigElement>, ShaderError> {
         match c.part(fourcc) {
-            Some(part) => super::signature_with(part.data, true),
+            Some(part) => super::signature(part.data),
             None => Ok(Vec::new()),
         }
     };
@@ -97,14 +97,16 @@ fn build(
         .iter()
         .position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
     else {
-        return Err(unsupported("a rectangle list without a four-component position"));
+        return Err(unsupported(
+            "a rectangle list without a four-component position",
+        ));
     };
     for e in &mut outputs {
         // Interpolation as `emit_program` declares a vertex shader's
         // outputs; a geometry shader's inputs carry the same modes.
         e.interp = match (e.kind, e.comp) {
             (3, _) => 4,
-            (0 | 6 | 7, 8 | 9) => 2,
+            (0 | 6 | 7, 9) => 2,
             (0, _) => 1,
             _ => 0,
         };
@@ -204,7 +206,7 @@ fn build(
     let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
     for (id, columns) in corners.iter().enumerate() {
         let input = &s.inputs[id];
-        let float = matches!(input.comp, 8 | 9);
+        let float = input.comp == 9;
         let flat = !float
             || ps_inputs.iter().any(|e| {
                 e.interp == 1 && input.name.eq_ignore_ascii_case(&e.name) && input.index == e.index
@@ -261,10 +263,10 @@ fn build(
             block = s.m.new_block();
         }
         for (id, columns) in emitted.iter().enumerate() {
-            let name = match s.outputs[id].comp {
-                8 => "storeOutput.f16",
-                9 => "storeOutput.f32",
-                _ => "storeOutput.i32",
+            let name = if s.outputs[id].comp == 9 {
+                "storeOutput.f32"
+            } else {
+                "storeOutput.i32"
             };
             for (col, values) in columns.iter().enumerate() {
                 let args = [
@@ -316,20 +318,12 @@ fn strip_vertices<T: Copy, C: Copy>(
 
 /// Column `col` of input `id` at vertex `vertex` of the triangle.
 fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
-    let (name, ty) = match s.inputs[id].comp {
-        8 => {
-            s.flags |= super::shader::flags::NATIVE_LOW_PRECISION;
-            ("loadInput.f16", s.m.half())
-        }
-        9 => ("loadInput.f32", s.t.f32),
-        _ => ("loadInput.i32", s.t.i32),
+    let (name, ty) = if s.inputs[id].comp == 9 {
+        ("loadInput.f32", s.t.f32)
+    } else {
+        ("loadInput.i32", s.t.i32)
     };
-    let args = [
-        s.m.i32(id as u32),
-        s.m.i32(0),
-        s.m.i8(col),
-        s.m.i32(vertex),
-    ];
+    let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), s.m.i32(vertex)];
     let entry = s.entry;
     s.op(entry, name, Attr::ReadNone, ty, 4, &args)
 }
@@ -389,7 +383,17 @@ mod tests {
                         *y = -*y;
                     }
                 }
-                assert_eq!(strip.map(|t| face(points, t)), [if ccw { -1 } else { 1 }; 2]);
+                assert_eq!(
+                    strip.map(|t| face(points, t)),
+                    [if ccw { -1 } else { 1 }; 2]
+                );
+                // Since the same values sit at the same position on both
+                // faces, interpolated values also agree after the rotation.
+                let values = points.map(|[x, y]| 11 + 3 * x - 5 * y);
+                assert_eq!(
+                    strip.map(|t| t.map(|i| values[i]).iter().sum::<i32>()),
+                    old[k].map(|t| t.map(|i| values[i]).iter().sum::<i32>())
+                );
             }
         }
         let [a, b, c, _] = strip_vertices([0, 1, 2, 3], [false; 3], false, select);

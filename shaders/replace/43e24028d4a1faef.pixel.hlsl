@@ -1,12 +1,3 @@
-#include "view_heap_layout.hlsli"
-
-#ifdef LARP_NATIVE_F16_IO
-#define IO_F16_3 float16_t3
-#define IO_F16_4 float16_t4
-#else
-#define IO_F16_3 float3
-#define IO_F16_4 float4
-#endif
 // 43e24028d4a1faef, pixel: PS_DeferredTextured (main multi-target PBR deferred G-buffer shader).
 // Runs ~95 draws/frame across buildings, props, roads, vehicles, and world geometry (0.452 ms/frame).
 //
@@ -40,8 +31,9 @@ ByteAddressBuffer t_shifts : register(t253, space1);
 SamplerComparisonState s0 : register(s0, space0);
 SamplerState           s1 : register(s1, space0);
 
-static const uint VIEW_TITLE_LIMIT = TITLE_LIMIT;
-static const uint NULL_VIEW_SLOT = NULL_SLOT;
+static const uint VIEW_TITLE_LIMIT = 606782u;
+static const uint HEAP_VIEW_SLOT   = 606783u;
+static const uint NULL_VIEW_SLOT   = 999999u;
 static const uint SHIFT_MAX_SLOT   = 2097151u;
 static const uint RAW_MAX_OFFSET   = 2147483584u;
 
@@ -88,8 +80,8 @@ struct PSInput
     linear float4        col1 : COLOR1;
     linear float2        tc0  : TEXCOORD0;
     linear float         tc9  : TEXCOORD9;
-    linear IO_F16_3      tc1  : TEXCOORD1;
-    linear IO_F16_4      tc4  : TEXCOORD4;
+    linear float3        tc1  : TEXCOORD1;
+    linear float4        tc4  : TEXCOORD4;
     linear float3        tc3  : TEXCOORD3;
     linear float4        tc10 : TEXCOORD10;
 };

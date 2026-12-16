@@ -20,11 +20,6 @@
 //! executable and its DLLs at startup (beneath the FidelityFX interposer,
 //! which only looks at its own DLL), and those of DLLs the title loads
 //! later; a Bink export looked up with `GetProcAddress` is not.
-//!
-//! Written by C-GDev (fork PR 613, 75fe122c; the idea from XCL PR #1053,
-//! code written anew for VIctory's loader), as carried in
-//! CuteBooty/victory-8gb and lobomfz/VIctory-xmem (0a4aadf, 25b1a09);
-//! the `VICTORY_` switches renamed `LARP_` for this tree.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -52,13 +47,21 @@ const INTRO: (u32, u32, u32) = (3840, 2160, 450);
 /// Whether the first movie has been looked at ([`Mode::Intro`]).
 static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
 
-/// `LARP_SKIP_BINK` (`0`, `1` or `all`), as [`larp_core::switch::word`]
-/// reads it.
 fn parse_mode(value: Option<&OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_SKIP_BINK", value, &["0", "1", "all"]) {
-        Some("1") => Mode::NotLooping,
-        Some("all") => Mode::All,
-        _ => Mode::Off,
+    let Some(value) = value.and_then(OsStr::to_str) else {
+        return Mode::Off;
+    };
+    match value.trim() {
+        "" | "0" => Mode::Off,
+        "1" => Mode::NotLooping,
+        v if v.eq_ignore_ascii_case("all") => Mode::All,
+        v => {
+            tracing::warn!(
+                value = v,
+                "LARP_SKIP_BINK: expected 1 or all; not skipping"
+            );
+            Mode::Off
+        }
     }
 }
 
@@ -323,7 +326,7 @@ mod tests {
             // SAFETY: either `f` or a wrapper of the same type.
             unsafe { std::mem::transmute::<usize, Export>(address) }
         };
-        let dll = "Bink2Scarlett.dll";
+        let dll = "Bink2Host.dll";
         // Off, other DLLs and exports that are not wrapped stay as they are.
         assert_eq!(wrap_with(Mode::Off, dll, "BinkWait", 0x1000), 0x1000);
         assert_eq!(wrap_with(Mode::All, "game.dll", "BinkWait", 0x1000), 0x1000);

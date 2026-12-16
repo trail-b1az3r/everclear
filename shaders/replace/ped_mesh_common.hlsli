@@ -1,4 +1,3 @@
-#include "view_heap_layout.hlsli"
 // Shared implementation for pre-skinned pedestrian mesh shaders (MS_VS_PedTransformPreSkinD_b1a27fc2_Wrapped):
 // - f841ad74ec6e7367.mesh.hlsl (default: TANGENT0/TANGENT1, t_vb[76] aniso desc, UV0 decals, TEXCOORD18.zw = UV1)
 // - 5bd95fdec765c0d6.mesh.hlsl (PED_MESH_VARIANT_5BD9: TEXCOORD13/TEXCOORD19, t_vb[72] aniso desc,
@@ -32,8 +31,9 @@ ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
 ByteAddressBuffer t_vb     : register(t3,   space1);
 
-static const uint VIEW_TITLE_LIMIT = TITLE_LIMIT;
-static const uint NULL_VIEW_SLOT = NULL_SLOT;
+static const uint VIEW_TITLE_LIMIT = 606782u;
+static const uint HEAP_VIEW_SLOT   = 606783u;
+static const uint NULL_VIEW_SLOT   = 999999u;
 static const uint SHIFT_MAX_SLOT   = 2097151u;
 static const uint RAW_MAX_OFFSET   = 2147483584u;
 

@@ -3,51 +3,7 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
-use std::sync::OnceLock;
-
 use windows::Win32::Graphics::Direct3D12::*;
-
-/// Parses `LARP_FORCE_AF`: accepts `1..=16`; unset, `0`, or invalid values disable the override.
-fn parse_force_af(value: Option<&str>) -> Option<u32> {
-    value?
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|&af| (1..=16).contains(&af))
-}
-
-/// Optional minimum anisotropy (`1..=16`) from `LARP_FORCE_AF`, applied strictly to
-/// samplers that are ALREADY plain `D3D12_FILTER_ANISOTROPIC` (`0x55`, non-comparison,
-/// non-MIN/MAX reduction). Logs once at startup when active.
-pub(crate) fn force_anisotropy() -> Option<u32> {
-    static FORCE_AF: OnceLock<Option<u32>> = OnceLock::new();
-    *FORCE_AF.get_or_init(|| {
-        let af = parse_force_af(std::env::var("LARP_FORCE_AF").ok().as_deref());
-        if let Some(af) = af {
-            tracing::info!(
-                anisotropy = af,
-                "samplers: forcing minimum anisotropy on anisotropic non-comparison samplers"
-            );
-        }
-        af
-    })
-}
-
-/// Upgrades `desc.MaxAnisotropy` to at least `force_af` (clamped to `1..=16`) strictly
-/// when `desc.Filter` is already `D3D12_FILTER_ANISOTROPIC` (`0x55`). Point, linear,
-/// comparison (`0xD5`), and MIN/MAX reduction (`0x155`/`0x1D5`) samplers are never touched.
-pub(crate) fn apply_force_af_with(desc: &mut D3D12_SAMPLER_DESC, force_af: Option<u32>) {
-    if let Some(af) = force_af.filter(|&v| (1..=16).contains(&v))
-        && desc.Filter == D3D12_FILTER_ANISOTROPIC
-    {
-        desc.MaxAnisotropy = desc.MaxAnisotropy.clamp(1, 16).max(af).min(16);
-    }
-}
-
-/// Applies the `LARP_FORCE_AF` override (if configured) to a host sampler description.
-pub(crate) fn apply_force_af(desc: &mut D3D12_SAMPLER_DESC) {
-    apply_force_af_with(desc, force_anisotropy());
-}
 
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,10 +28,6 @@ struct Fields {
 
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
-        self.host_with(force_anisotropy())
-    }
-
-    fn host_with(&self, force_af: Option<u32>) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -95,11 +47,12 @@ impl Fields {
         } else {
             linear(self.min) << 4 | linear(self.mag) << 2 | u32::from(self.mip == 2)
         };
-        let mut desc = D3D12_SAMPLER_DESC {
+        D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
+            // Tequila 94e3ef8: leave LARP_MIP_BIAS to the shared host policy.
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
@@ -115,10 +68,38 @@ impl Fields {
             } else {
                 self.max_lod
             },
-        };
-        apply_force_af_with(&mut desc, force_af);
-        desc
+        }
     }
+}
+
+/// The host's level bias for the console description's two, its LOD bias
+/// (word 11) and its secondary LOD bias (word 12): their sum, within what
+/// the host takes.
+///
+/// The console's sampler has both: `LOD_BIAS` (bits 0-13 of word 2, signed
+/// 5.8) and `LOD_BIAS_SEC` (bits 14-19, signed 1.4), each added to the
+/// computed level. The second holds no more than -2 to 1.9375, so a larger
+/// one stops there as the hardware's field does. A word that is no number
+/// is no bias.
+///
+/// The second is where the title puts the bias of its upscaler. When that
+/// bias changes (`log2` of the render size over the output's, less one:
+/// -1.58 at the console's own two thirds, -2 at half), the title makes its
+/// samplers again, those it marks for the bias with the value in this word
+/// and nothing in the first (read in its code: +0x12B96B0 stores its one
+/// bias at +0x30 of the description). Left out, every texture is sampled
+/// as the render size would sample it, not the output's, and the upscaler
+/// has a level or two less to work with.
+pub(crate) fn level_bias(first: f32, second: f32) -> f32 {
+    /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
+    const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
+    let number = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let second = number(second).clamp(SECOND.0, SECOND.1);
+    let first = number(first);
+    // Nothing in the second field: the first is the whole bias, sign of zero
+    // included (a sum would turn -0.0 into +0.0).
+    let total = if second == 0.0 { first } else { first + second };
+    total.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
 }
 
 /// The console's sampler description (27 words): flags, magnification,
@@ -135,7 +116,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12)),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -145,108 +126,56 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::console;
 
-    fn sample_fields(mag: u32, min: u32, mip: u32, mode: u32, anisotropy: u32, compare: u32) -> Fields {
-        Fields {
-            mag,
-            min,
-            mip,
-            mode,
-            address: [1, 1, 1],
-            anisotropy,
-            compare,
-            min_lod: 0.0,
-            max_lod: f32::MAX,
-            bias: 0.0,
-            border: [0.0; 4],
+    #[test]
+    fn console_passes_title_bias_to_the_shared_policy_unchanged() {
+        let mut words = [0; 27];
+        words[10] = 8.0f32.to_bits();
+        for filters in [[1, 1, 2], [3, 3, 2], [0, 0, 1], [1, 1, 0]] {
+            words[1..=3].copy_from_slice(&filters);
+            for bias in [-1.5f32, -0.0, 0.5] {
+                words[11] = bias.to_bits();
+                assert_eq!(console(&words).MipLODBias.to_bits(), words[11]);
+            }
         }
     }
+}
 
-    #[test]
-    fn force_af_upgrades_plain_anisotropic_samplers() {
-        let f = sample_fields(3, 3, 2, 0, 4, 0);
-        let stock = f.host_with(None);
-        assert_eq!(stock.Filter, D3D12_FILTER_ANISOTROPIC);
-        assert_eq!(stock.MaxAnisotropy, 4);
+#[cfg(test)]
+mod level_bias_tests {
+    use super::{console, level_bias};
 
-        let boosted = f.host_with(Some(16));
-        assert_eq!(boosted.Filter, D3D12_FILTER_ANISOTROPIC);
-        assert_eq!(boosted.MaxAnisotropy, 16);
-
-        // Existing higher anisotropy is preserved (`max(current, force_af)`).
-        let already_high = sample_fields(3, 3, 2, 0, 16, 0).host_with(Some(8));
-        assert_eq!(already_high.MaxAnisotropy, 16);
-
-        // `View::Sampler` direct `D3D12_SAMPLER_DESC` path: `4x -> 16x`.
-        let mut raw = stock;
-        apply_force_af_with(&mut raw, Some(16));
-        assert_eq!(raw.Filter, D3D12_FILTER_ANISOTROPIC);
-        assert_eq!(raw.MaxAnisotropy, 16);
+    /// A console description with these two bias words and nothing else.
+    fn described(first: f32, second: f32) -> [u32; 27] {
+        let mut words = [0u32; 27];
+        words[11] = first.to_bits();
+        words[12] = second.to_bits();
+        words
     }
 
     #[test]
-    fn force_af_leaves_comparison_and_reduction_anisotropic_untouched() {
-        // Comparison anisotropic (e.g. shadow sampler, compare = LESS_EQUAL = 4).
-        let cmp = sample_fields(3, 3, 2, 0, 4, 4).host_with(Some(16));
-        assert_eq!(cmp.Filter, D3D12_FILTER_COMPARISON_ANISOTROPIC);
-        assert_eq!(cmp.MaxAnisotropy, 4);
-
-        // MIN / MAX reduction anisotropic samplers stay untouched too.
-        let min_aniso = sample_fields(3, 3, 2, 1, 4, 0).host_with(Some(16));
-        assert_eq!(min_aniso.Filter, D3D12_FILTER_MINIMUM_ANISOTROPIC);
-        assert_eq!(min_aniso.MaxAnisotropy, 4);
-
-        let max_aniso = sample_fields(3, 3, 2, 2, 4, 0).host_with(Some(16));
-        assert_eq!(max_aniso.Filter, D3D12_FILTER_MAXIMUM_ANISOTROPIC);
-        assert_eq!(max_aniso.MaxAnisotropy, 4);
-
-        // Direct `View::Sampler` path on comparison anisotropic.
-        let mut raw_cmp = D3D12_SAMPLER_DESC {
-            Filter: D3D12_FILTER_COMPARISON_ANISOTROPIC,
-            MaxAnisotropy: 4,
-            ..Default::default()
-        };
-        apply_force_af_with(&mut raw_cmp, Some(16));
-        assert_eq!(raw_cmp.MaxAnisotropy, 4);
+    fn the_secondary_bias_reaches_the_host_sampler() {
+        // As the title writes its upscaler's bias: the second word alone.
+        assert_eq!(console(&described(0.0, -2.0)).MipLODBias, -2.0);
+        assert_eq!(console(&described(0.0, -1.585)).MipLODBias, -1.585);
+        // A description with none has none.
+        assert_eq!(console(&described(0.0, 0.0)).MipLODBias, 0.0);
+        // The first alone, as before, and the two together.
+        assert_eq!(console(&described(0.5, 0.0)).MipLODBias, 0.5);
+        assert_eq!(console(&described(0.5, -1.5)).MipLODBias, -1.0);
     }
 
     #[test]
-    fn force_af_leaves_linear_and_point_samplers_untouched() {
-        // Trilinear (`MIN_MAG_MIP_LINEAR`, 0x15).
-        let linear = sample_fields(1, 1, 2, 0, 1, 0).host_with(Some(16));
-        assert_eq!(linear.Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
-        assert_eq!(linear.MaxAnisotropy, 1);
-
-        // Point (`MIN_MAG_MIP_POINT`, 0x00).
-        let point = sample_fields(0, 0, 1, 0, 1, 0).host_with(Some(16));
-        assert_eq!(point.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
-        assert_eq!(point.MaxAnisotropy, 1);
-
-        // Direct `View::Sampler` path on linear, point, and comparison linear.
-        for filter in [
-            D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-            D3D12_FILTER_MIN_MAG_MIP_POINT,
-            D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
-            D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR,
-        ] {
-            let mut raw = D3D12_SAMPLER_DESC { Filter: filter, MaxAnisotropy: 1, ..Default::default() };
-            apply_force_af_with(&mut raw, Some(16));
-            assert_eq!(raw.Filter, filter);
-            assert_eq!(raw.MaxAnisotropy, 1);
-        }
-    }
-
-    #[test]
-    fn parse_force_af_validates_bounds() {
-        assert_eq!(parse_force_af(None), None);
-        assert_eq!(parse_force_af(Some("")), None);
-        assert_eq!(parse_force_af(Some("0")), None);
-        assert_eq!(parse_force_af(Some("17")), None);
-        assert_eq!(parse_force_af(Some("off")), None);
-        assert_eq!(parse_force_af(Some("-4")), None);
-        assert_eq!(parse_force_af(Some("1")), Some(1));
-        assert_eq!(parse_force_af(Some(" 8 ")), Some(8));
-        assert_eq!(parse_force_af(Some("16")), Some(16));
+    fn a_bias_stays_within_what_the_hardware_and_the_host_take() {
+        // The second stops at its field's ends.
+        assert_eq!(level_bias(0.0, -2.585), -2.0);
+        assert_eq!(level_bias(0.0, 3.0), 1.9375);
+        // The sum stops at the host's.
+        assert_eq!(level_bias(-15.0, -2.0), -16.0);
+        assert_eq!(level_bias(15.0, 1.0), 15.99);
+        // A word that is no number is none.
+        assert_eq!(level_bias(f32::NAN, -2.0), -2.0);
+        assert_eq!(level_bias(0.5, f32::INFINITY), 0.5);
     }
 }

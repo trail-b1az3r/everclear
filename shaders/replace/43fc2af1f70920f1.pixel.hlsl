@@ -1,10 +1,3 @@
-#include "view_heap_layout.hlsli"
-
-#ifdef LARP_NATIVE_F16_IO
-#define IO_F16_4 float16_t4
-#else
-#define IO_F16_4 float4
-#endif
 // 43fc2af1f70920f1, pixel: PS_DeferredTexturedStdNC (terrain / world deferred G-buffer pass).
 // Paired with mesh shader a6a6702e5c2a8ba9 (MS_VS_TransformTerrainNormalTint).
 //
@@ -34,8 +27,9 @@ cbuffer UserData : register(b0, space0)
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
 
-static const uint VIEW_TITLE_LIMIT = TITLE_LIMIT;
-static const uint NULL_VIEW_SLOT = NULL_SLOT;
+static const uint VIEW_TITLE_LIMIT = 606782u;
+static const uint HEAP_VIEW_SLOT   = 606783u;
+static const uint NULL_VIEW_SLOT   = 999999u;
 static const uint SHIFT_MAX_SLOT   = 2097151u;
 static const uint RAW_MAX_OFFSET   = 2147483584u;
 
@@ -75,8 +69,8 @@ struct PSInput
     linear float          clipDist    : SV_ClipDistance0;
     noperspective float4  pos         : SV_Position;
     nointerpolation uint4 tc0         : TEXCOORD0;
-    linear IO_F16_4       tc1         : TEXCOORD1;
-    linear IO_F16_4       tc2         : TEXCOORD2;
+    linear float4         tc1         : TEXCOORD1;
+    linear float4         tc2         : TEXCOORD2;
     linear float2         tc4         : TEXCOORD4;
     linear float2         tc5         : TEXCOORD5;
     linear float3         tc6         : TEXCOORD6;

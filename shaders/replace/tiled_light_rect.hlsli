@@ -1,4 +1,3 @@
-#include "view_heap_layout.hlsli"
 // Shared zero-GS vertex implementation for the 4 identical tiled-lighting TOPO(19)
 // vertex shaders:
 // - 25ebc92075b62822 (60 pipelines)
@@ -34,7 +33,8 @@ cbuffer UserData : register(b0, space0)
 
 ByteAddressBuffer t_tables : register(t252, space1);
 
-static const uint NULL_VIEW_SLOT = NULL_SLOT;
+static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_VIEW_SLOT = 999999u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
 uint table_word(uint table_base, uint byte_off)

@@ -1,4 +1,3 @@
-#include "view_heap_layout.hlsli"
 // e732a8b4bea4c0dd, vertex: VS_TileGridDefaultPass (8x8 pixel tile grid, DoF composite).
 // Paired with pixel 456f02b52910aabc under console TOPO(19) (RECTANGLES).
 //
@@ -24,7 +23,8 @@ cbuffer UserData : register(b0, space0)
 
 ByteAddressBuffer t_tables : register(t252, space1);
 
-static const uint NULL_VIEW_SLOT = NULL_SLOT;
+static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_VIEW_SLOT = 999999u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
 uint table_word(uint table_base, uint byte_off)
