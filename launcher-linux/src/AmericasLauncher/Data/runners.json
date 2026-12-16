@@ -1,0 +1,673 @@
+[
+  {
+    "id": "custom",
+    "name": "Custom Runner 1",
+    "gitUrl": "",
+    "dependencies": [
+      {
+        "name": "Git",
+        "wingetId": "Git.Git",
+        "check": "command:git"
+      },
+      {
+        "name": "Visual Studio Build Tools (C++)",
+        "wingetId": "Microsoft.VisualStudio.2022.BuildTools",
+        "check": "vsbuildtools",
+        "wingetOverride": "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+      },
+      {
+        "name": "Rust (rustup)",
+        "wingetId": "Rustlang.Rustup",
+        "check": "command:rustup"
+      }
+    ],
+    "buildCommands": [
+      "rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal",
+      "cargo +stable-x86_64-pc-windows-msvc build --release --workspace"
+    ],
+    "exe": "target\\release\\victory.exe",
+    "launchArgs": "run \"{gameExe}\" --execute",
+    "notes": "Custom GitHub Repository"
+  },
+  {
+    "id": "custom2",
+    "name": "Custom Runner 2",
+    "gitUrl": "",
+    "dependencies": [
+      {
+        "name": "Git",
+        "wingetId": "Git.Git",
+        "check": "command:git"
+      },
+      {
+        "name": "Visual Studio Build Tools (C++)",
+        "wingetId": "Microsoft.VisualStudio.2022.BuildTools",
+        "check": "vsbuildtools",
+        "wingetOverride": "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+      },
+      {
+        "name": "Rust (rustup)",
+        "wingetId": "Rustlang.Rustup",
+        "check": "command:rustup"
+      }
+    ],
+    "buildCommands": [
+      "rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal",
+      "cargo +stable-x86_64-pc-windows-msvc build --release --workspace"
+    ],
+    "exe": "target\\release\\victory.exe",
+    "launchArgs": "run \"{gameExe}\" --execute",
+    "notes": "Custom GitHub Repository"
+  },
+  {
+    "id": "custom3",
+    "name": "Custom Runner 3",
+    "gitUrl": "",
+    "dependencies": [
+      {
+        "name": "Git",
+        "wingetId": "Git.Git",
+        "check": "command:git"
+      },
+      {
+        "name": "Visual Studio Build Tools (C++)",
+        "wingetId": "Microsoft.VisualStudio.2022.BuildTools",
+        "check": "vsbuildtools",
+        "wingetOverride": "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+      },
+      {
+        "name": "Rust (rustup)",
+        "wingetId": "Rustlang.Rustup",
+        "check": "command:rustup"
+      }
+    ],
+    "buildCommands": [
+      "rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal",
+      "cargo +stable-x86_64-pc-windows-msvc build --release --workspace"
+    ],
+    "exe": "target\\release\\victory.exe",
+    "launchArgs": "run \"{gameExe}\" --execute",
+    "notes": "Custom GitHub Repository"
+  },
+  {
+    "id": "xcl",
+    "name": "XCL",
+    "gitUrl": "https://github.com/xcl-dev/xcl.git",
+    "dependencies": [
+      {
+        "name": "Git",
+        "wingetId": "Git.Git",
+        "check": "command:git"
+      },
+      {
+        "name": "Visual Studio Build Tools (C++)",
+        "wingetId": "Microsoft.VisualStudio.2022.BuildTools",
+        "check": "vsbuildtools",
+        "wingetOverride": "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+      },
+      {
+        "name": "Rust (rustup)",
+        "wingetId": "Rustlang.Rustup",
+        "check": "command:rustup"
+      }
+    ],
+    "buildCommands": [
+      "rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal",
+      "cargo +stable-x86_64-pc-windows-msvc build --release --workspace"
+    ],
+    "exe": "target\\release\\xcl.exe",
+    "launchArgs": "run \"{gameFolder}\"",
+    "notes": "Best with Both",
+    "recommended": {
+      "both": {
+        "summary": "No special settings are recommended by this project. The Series S/X button sets XCL_DEVICE_TYPE for you.",
+        "env": []
+      }
+    }
+  },
+  {
+    "id": "nvidia",
+    "name": "Darner (Old Nvidia-VIctory)",
+    "gitUrl": "https://git.gtahub.st/TrustNo1/Darner.git",
+    "dependencies": [
+      {
+        "name": "Git",
+        "wingetId": "Git.Git",
+        "check": "command:git"
+      }
+    ],
+    "buildCommands": [],
+    "exe": "",
+    "launchArgs": "",
+    "notes": "Settings on its own page"
+  },
+  {
+    "id": "cgbj",
+    "name": "CGBJ - Victory Based",
+    "gitUrl": "https://github.com/DoubleGhosty/cool_fox.git",
+    "dependencies": [
+      {
+        "name": "Git",
+        "wingetId": "Git.Git",
+        "check": "command:git"
+      },
+      {
+        "name": "Visual Studio Build Tools (C++)",
+        "wingetId": "Microsoft.VisualStudio.2022.BuildTools",
+        "check": "vsbuildtools",
+        "wingetOverride": "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+      },
+      {
+        "name": "Rust (rustup)",
+        "wingetId": "Rustlang.Rustup",
+        "check": "command:rustup"
+      }
+    ],
+    "buildCommands": [
+      "rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal",
+      "cargo +stable-x86_64-pc-windows-msvc build --release --workspace"
+    ],
+    "exe": "target\\release\\victory.exe",
+    "launchArgs": "run \"{gameExe}\" --execute",
+    "notes": "Best with Nvidia",
+    "recommended": {
+      "both": {
+        "summary": "The settings from the runner's own Play-VIctory.cmd (pareto residency). The author's launcher uses Series S: use the Series S/X button. Same for AMD and Nvidia.",
+        "env": [
+          {
+            "name": "VICTORY_AMBIENT_AIR",
+            "value": "1.5",
+            "desc": "Strength of the light in the air."
+          },
+          {
+            "name": "VICTORY_TEXTURE_NO_WAIT",
+            "value": "1",
+            "desc": "Textures do not stall the frame."
+          },
+          {
+            "name": "VICTORY_RELAY",
+            "value": "2",
+            "desc": "Command relay."
+          },
+          {
+            "name": "VICTORY_WIDE_BACK",
+            "value": "1",
+            "desc": "Wider write-back path."
+          },
+          {
+            "name": "VICTORY_CARD_REHASH_RUNS",
+            "value": "1",
+            "desc": "GPU-side change tracking."
+          },
+          {
+            "name": "VICTORY_JOIN_COPIES",
+            "value": "1",
+            "desc": "Merges copy commands."
+          },
+          {
+            "name": "VICTORY_INDIRECT_WINDOW",
+            "value": "1",
+            "desc": "Batches indirect draws."
+          },
+          {
+            "name": "VICTORY_RELAY_COPY",
+            "value": "1",
+            "desc": "Command relay for copies."
+          },
+          {
+            "name": "VICTORY_CARD_STEPS",
+            "value": "2",
+            "desc": "GPU-side change tracking."
+          },
+          {
+            "name": "VICTORY_INDIRECT_BATCH",
+            "value": "2",
+            "desc": "Batches indirect draws."
+          },
+          {
+            "name": "VICTORY_MAP_THREADS",
+            "value": "1",
+            "desc": "Memory-mapping thread count."
+          },
+          {
+            "name": "VICTORY_CARD_AWAKE",
+            "value": "1",
+            "desc": "GPU-side change tracking."
+          },
+          {
+            "name": "VICTORY_SHOW_AFTER",
+            "value": "1",
+            "desc": "Presents frames after their work is submitted."
+          },
+          {
+            "name": "VICTORY_AMBIENT",
+            "value": "constant:0.8",
+            "desc": "Even constant light (0.8) instead of a per-frame estimate, which washed the frame out in bright doorways."
+          },
+          {
+            "name": "VICTORY_TEXTURE_GUARD",
+            "value": "0",
+            "desc": "Texture write guard off."
+          },
+          {
+            "name": "VICTORY_THIN",
+            "value": "0",
+            "desc": "Asynchronous submission off on NVIDIA (head skin was not drawn with it)."
+          },
+          {
+            "name": "VICTORY_JOIN_PARTS",
+            "value": "0",
+            "desc": "Off on NVIDIA (repeated frames of the opening video)."
+          },
+          {
+            "name": "VICTORY_PORT_GUARD",
+            "value": "1",
+            "desc": "Renderer port: write-guard lock sharing (saves 2-5 ms per frame)."
+          },
+          {
+            "name": "VICTORY_PORT_JOURNAL",
+            "value": "1",
+            "desc": "Renderer port: journal split (saves 2-5 ms per frame)."
+          },
+          {
+            "name": "VICTORY_PORT_CONSTANTS",
+            "value": "0",
+            "desc": "Renderer port 5 stays off (can raise a C++ exception)."
+          },
+          {
+            "name": "VICTORY_PORT_CBV",
+            "value": "0",
+            "desc": "Renderer port 1 stays off (can drop road surfaces on 8 GB NVIDIA cards)."
+          },
+          {
+            "name": "VICTORY_LIBRARY_STORE_LATER",
+            "value": "1",
+            "desc": "Saves the pipeline library later (no 200 ms hitches)."
+          },
+          {
+            "name": "VICTORY_PIPELINE_WAIT_MS",
+            "value": "0",
+            "desc": "No pipeline wait (removes 500 ms frame stalls)."
+          },
+          {
+            "name": "VICTORY_UPLOAD_AHEAD",
+            "value": "1",
+            "desc": "Uploads data ahead of time."
+          },
+          {
+            "name": "VICTORY_LEVELS_ON_DEMAND",
+            "value": "1",
+            "desc": "Texture levels on demand."
+          },
+          {
+            "name": "VICTORY_CARD_BUFFERS_MIN_KB",
+            "value": "64",
+            "desc": "Smallest buffer the change tracking watches (KB)."
+          },
+          {
+            "name": "VICTORY_LOG",
+            "value": "warn",
+            "desc": "Only warnings in the log (smaller, faster log)."
+          }
+        ]
+      }
+    }
+  },
+  {
+    "id": "xmem",
+    "name": "VIctory xmem (Linux, AMD)",
+    "platform": "linux",
+    "gitUrl": "https://github.com/lobomfz/VIctory-xmem.git",
+    "dependencies": [],
+    "buildCommands": [
+      "bash setup.sh"
+    ],
+    "exe": "target/x86_64-pc-windows-msvc/release/victory.exe",
+    "launch": "run.sh",
+    "launchArgs": "play",
+    "stopCommand": "systemctl --user stop 'um-*.scope'",
+    "notes": "Best with AMD. Linux only: a patched RADV maps the game's memory straight into the GPU, so nothing is copied back every frame. setup.sh builds Mesa, vkd3d-proton and VIctory (tools it needs: see its docs/BUILD.md); the first Play prepares every pipeline (several minutes).",
+    "recommended": {}
+  },
+  {
+    "id": "bazzite",
+    "name": "VIctory-linux (Brayan, Linux, NVIDIA)",
+    "platform": "linux",
+    "gitUrl": "https://github.com/BrayanOfficiel/VIctory-linux.git",
+    "dependencies": [],
+    "buildCommands": [
+      "set -o pipefail; ln -sfn \"$(distrobox enter victory -- \"$PWD/scripts/base.sh\" victory-neo | tail -n1)\" victory-neo.exe"
+    ],
+    "exe": "victory-neo.exe",
+    "launch": "run.sh",
+    "launchArgs": "\"{gameExe}\"",
+    "notes": "Best with NVIDIA. Linux only: BrayanOfficiel/VIctory-linux runs VIctory-Neo under Proton (Series S, AMD frame generation in F1). Needs a distrobox named 'victory' with clang, lld, Rust and cargo-xwin, and Windows 10/11's d3dcompiler_47.dll (10.0.x) in ~/.local/share/victory/ (an older 6.x one gives a black world). The first Play prepares about 1,500 shaders (a few minutes).",
+    "recommended": {}
+  },
+  {
+    "id": "sandbar",
+    "name": "VIctory - SandBar",
+    "gitUrl": "https://github.com/SandBar-developer/VIctory-SandBar.git",
+    "dependencies": [
+      {
+        "name": "Git",
+        "wingetId": "Git.Git",
+        "check": "command:git"
+      },
+      {
+        "name": "Visual Studio Build Tools (C++)",
+        "wingetId": "Microsoft.VisualStudio.2022.BuildTools",
+        "check": "vsbuildtools",
+        "wingetOverride": "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+      },
+      {
+        "name": "Rust (rustup)",
+        "wingetId": "Rustlang.Rustup",
+        "check": "command:rustup"
+      }
+    ],
+    "buildCommands": [
+      "cargo build --release --locked -p victory"
+    ],
+    "exe": "target\\release\\victory.exe",
+    "launchArgs": "play \"{gameExe}\"",
+    "notes": "Built from source. Launch runs victory.exe play with your game exe. Console and GPU options are not used."
+  },
+  {
+    "id": "victory-bogdy",
+    "name": "VIctory-bogdy",
+    "gitUrl": "https://github.com/ByBogdy/victory-bogdy.git",
+    "branch": "engine/v1",
+    "dependencies": [
+      {
+        "name": "Git",
+        "wingetId": "Git.Git",
+        "check": "command:git"
+      },
+      {
+        "name": "Visual Studio Build Tools (C++)",
+        "wingetId": "Microsoft.VisualStudio.2022.BuildTools",
+        "check": "vsbuildtools",
+        "wingetOverride": "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+      },
+      {
+        "name": "Rust (rustup)",
+        "wingetId": "Rustlang.Rustup",
+        "check": "command:cargo"
+      },
+      {
+        "name": "PowerShell 7",
+        "wingetId": "Microsoft.PowerShell",
+        "check": "command:pwsh"
+      }
+    ],
+    "buildCommands": [
+      "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/BUILD_AMD.ps1 -CpuTarget generic"
+    ],
+    "exe": "target\\release\\victory.exe",
+    "launchArgs": "run \"{gameExe}\" --execute",
+    "notes": "Best with AMD (engine/v1)"
+  },
+  {
+    "id": "vodka",
+    "name": "Vodka",
+    "gitUrl": "https://github.com/skuza-oss/vodka",
+    "dependencies": [
+      {
+        "name": "Git",
+        "wingetId": "Git.Git",
+        "check": "command:git"
+      },
+      {
+        "name": "Visual Studio Build Tools (C++)",
+        "wingetId": "Microsoft.VisualStudio.2022.BuildTools",
+        "check": "vsbuildtools",
+        "wingetOverride": "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+      },
+      {
+        "name": "Rust (rustup)",
+        "wingetId": "Rustlang.Rustup",
+        "check": "command:rustup"
+      }
+    ],
+    "buildCommands": [
+      "set \"RUSTFLAGS=-C target-cpu=x86-64-v3\"",
+      "cargo build --release --locked -p larp",
+      "if not exist \"target\\release\\shader-replace\" mkdir \"target\\release\\shader-replace\"",
+      "xcopy \"target\\shader-replace\" \"target\\release\\shader-replace\" /E /I /Y >NUL"
+    ],
+    "exe": "target\\release\\vodka.exe",
+    "launchArgs": "run \"{gameExe}\" --execute",
+    "notes": "Download the source and press Build, then you can play the game. First-time downloaders need to download the required files through Runtime after building.",
+    "recommended": {
+      "both": {
+        "summary": "Start environment for Vodka",
+        "env": [
+          {
+            "name": "LARP_NO_MODS",
+            "value": "0",
+            "desc": "Load the .dll and .asi mods (LARP_NO_MODS=1 turns them off)."
+          },
+          {
+            "name": "LARP_MFG_UNLOCKER",
+            "value": "{sourceDir}\\target\\release\\mfg\\MFGUnlocker.dll",
+            "desc": "Built-in MFG-Unlocker for DLSS Frame Generation (RTX 20/30/40)."
+          },
+          {
+            "name": "LARP_DLSS_PATH",
+            "value": "{sourceDir}\\target\\release\\dlss",
+            "desc": "NVIDIA DLSS files from the Runtime download."
+          },
+          {
+            "name": "LARP_STREAMLINE_DIR",
+            "value": "{sourceDir}\\target\\release\\streamline",
+            "desc": "NVIDIA Streamline files from the Runtime download."
+          },
+          {
+            "name": "LARP_FSR_PATH",
+            "value": "{sourceDir}\\target\\release\\fsr",
+            "desc": "AMD FidelityFX files from the Runtime download."
+          },
+          {
+            "name": "LARP_XESS_PATH",
+            "value": "{sourceDir}\\target\\release\\xess",
+            "desc": "Intel XeSS files from the Runtime download."
+          }
+        ]
+      }
+    },
+    "isNew": true
+  },
+  {
+    "id": "pascalvodka",
+    "name": "PascalVODKA (GTX 10)",
+    "gitUrl": "https://github.com/CheatoOfficial/pascalvodka",
+    "dependencies": [
+      {
+        "name": "Git",
+        "wingetId": "Git.Git",
+        "check": "command:git"
+      },
+      {
+        "name": "Visual Studio Build Tools (C++)",
+        "wingetId": "Microsoft.VisualStudio.2022.BuildTools",
+        "check": "vsbuildtools",
+        "wingetOverride": "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+      },
+      {
+        "name": "Rust (rustup)",
+        "wingetId": "Rustlang.Rustup",
+        "check": "command:rustup"
+      }
+    ],
+    "buildCommands": [
+      "set \"RUSTFLAGS=-C target-cpu=x86-64-v3\"",
+      "cargo build --release --locked -p larp",
+      "if not exist \"target\\release\\shader-replace\" mkdir \"target\\release\\shader-replace\"",
+      "xcopy \"target\\shader-replace\" \"target\\release\\shader-replace\" /E /I /Y >NUL",
+      "xcopy \"third-party\\meshemu\" \"target\\release\" /E /I /Y >NUL"
+    ],
+    "exe": "target\\release\\vodka.exe",
+    "launchArgs": "run \"{gameExe}\" --execute --console series-s",
+    "notes": "GTX 1080 / 1080 Ti. Build, then Play. The meshemu proxy is copied beside vodka.exe; apply the recommended settings.",
+    "recommended": {
+      "both": {
+        "summary": "GTX 10 (Pascal) profile from Run-Pascal.cmd",
+        "env": [
+          {
+            "name": "WINEDLLOVERRIDES",
+            "value": "d3d12=n,b",
+            "desc": "Loads the meshemu proxy d3d12.dll (beside vodka.exe) before vkd3d-proton: Pascal has no mesh shaders."
+          },
+          {
+            "name": "DXVK_CONFIG",
+            "value": "dxgi.hideNvidiaGpu = False",
+            "desc": "Keeps the NVIDIA card's real PCI ids visible to the layer."
+          },
+          {
+            "name": "LARP_AMBIENT",
+            "value": "0.8",
+            "desc": "Indirect-light stand-in; without it interiors go dark."
+          },
+          {
+            "name": "LARP_AMBIENT_ASIDE",
+            "value": "1",
+            "desc": "Part of the ambient stand-in."
+          },
+          {
+            "name": "LARP_AMBIENT_SPECULAR",
+            "value": "0",
+            "desc": "Reflection stand-in off (it leaves black ghosts on moving objects)."
+          },
+          {
+            "name": "LARP_AMBIENT_LIVE",
+            "value": "{sourceDir}\\ambient-live.txt",
+            "desc": "Ambient values you can edit while the game runs."
+          },
+          {
+            "name": "LARP_SKIP_SHADOW_MESH",
+            "value": "0",
+            "desc": "Far shadow cascades are drawn (skipping them leaves hard dark rectangles)."
+          },
+          {
+            "name": "LARP_SKIP_PIPELINES",
+            "value": "f22a76fcb967ee59,b58eb3ca6ee46427,f607780aa8e502d0",
+            "desc": "Skips three ray-tracing programs that leave white grain on cards without ray tracing."
+          },
+          {
+            "name": "LARP_HITCH_MS",
+            "value": "70",
+            "desc": "Logs frames longer than this many milliseconds."
+          },
+          {
+            "name": "LARP_NO_MODS",
+            "value": "0",
+            "desc": "Load the .dll and .asi mods (LARP_NO_MODS=1 turns them off)."
+          },
+          {
+            "name": "LARP_FSR_PATH",
+            "value": "{sourceDir}\\target\\release\\fsr",
+            "desc": "AMD FidelityFX files from the Runtime download."
+          }
+        ]
+      }
+    },
+    "isNew": true
+  },
+  {
+    "id": "everclear",
+    "name": "everclear (VODKA 0.7.6 + Pascal)",
+    "gitUrl": "https://github.com/trail-b1az3r/everclear",
+    "dependencies": [
+      {
+        "name": "Git",
+        "wingetId": "Git.Git",
+        "check": "command:git"
+      },
+      {
+        "name": "Visual Studio Build Tools (C++)",
+        "wingetId": "Microsoft.VisualStudio.2022.BuildTools",
+        "check": "vsbuildtools",
+        "wingetOverride": "--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+      },
+      {
+        "name": "Rust (rustup)",
+        "wingetId": "Rustlang.Rustup",
+        "check": "command:rustup"
+      }
+    ],
+    "buildCommands": [
+      "set \"RUSTFLAGS=-C target-cpu=x86-64-v3\"",
+      "cargo build --release --locked -p larp",
+      "if not exist \"target\\release\\shader-replace\" mkdir \"target\\release\\shader-replace\"",
+      "xcopy \"target\\shader-replace\" \"target\\release\\shader-replace\" /E /I /Y >NUL",
+      "xcopy \"third-party\\meshemu\" \"target\\release\" /E /I /Y >NUL"
+    ],
+    "exe": "target\\release\\vodka.exe",
+    "launchArgs": "run \"{gameExe}\" --execute --console series-s",
+    "notes": "VODKA v0.7.6 with the PascalVODKA GTX 10 line. Build, then Play. Apply the recommended settings.",
+    "recommended": {
+      "both": {
+        "summary": "GTX 10 (Pascal) profile from Run-Pascal.cmd",
+        "env": [
+          {
+            "name": "WINEDLLOVERRIDES",
+            "value": "d3d12=n,b",
+            "desc": "Loads the meshemu proxy d3d12.dll (beside vodka.exe) before vkd3d-proton: Pascal has no mesh shaders."
+          },
+          {
+            "name": "DXVK_CONFIG",
+            "value": "dxgi.hideNvidiaGpu = False",
+            "desc": "Keeps the NVIDIA card's real PCI ids visible to the layer."
+          },
+          {
+            "name": "LARP_AMBIENT",
+            "value": "0.8",
+            "desc": "Indirect-light stand-in; without it interiors go dark."
+          },
+          {
+            "name": "LARP_AMBIENT_ASIDE",
+            "value": "1",
+            "desc": "Part of the ambient stand-in."
+          },
+          {
+            "name": "LARP_AMBIENT_SPECULAR",
+            "value": "0",
+            "desc": "Reflection stand-in off (it leaves black ghosts on moving objects)."
+          },
+          {
+            "name": "LARP_AMBIENT_LIVE",
+            "value": "{sourceDir}\\ambient-live.txt",
+            "desc": "Ambient values you can edit while the game runs."
+          },
+          {
+            "name": "LARP_SKIP_SHADOW_MESH",
+            "value": "0",
+            "desc": "Far shadow cascades are drawn (skipping them leaves hard dark rectangles)."
+          },
+          {
+            "name": "LARP_SKIP_PIPELINES",
+            "value": "f22a76fcb967ee59,b58eb3ca6ee46427,f607780aa8e502d0",
+            "desc": "Skips three ray-tracing programs that leave white grain on cards without ray tracing."
+          },
+          {
+            "name": "LARP_HITCH_MS",
+            "value": "70",
+            "desc": "Logs frames longer than this many milliseconds."
+          },
+          {
+            "name": "LARP_NO_MODS",
+            "value": "0",
+            "desc": "Load the .dll and .asi mods (LARP_NO_MODS=1 turns them off)."
+          },
+          {
+            "name": "LARP_FSR_PATH",
+            "value": "{sourceDir}\\target\\release\\fsr",
+            "desc": "AMD FidelityFX files from the Runtime download."
+          }
+        ]
+      }
+    },
+    "isNew": true
+  }
+]

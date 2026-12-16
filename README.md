@@ -35,6 +35,12 @@ GTX 10 cards need NVIDIA's 580 driver branch (`nvidia-580xx-dkms` on Arch). GE-P
 settings for the GTX 1080 and a Portal: Revolution benchmark are in
 [linux/README.md](linux/README.md#ge-proton-on-the-gtx-1080).
 
+## Americas Launcher for Linux
+
+`launcher-linux/` carries [AmericasLauncher-linux](https://github.com/isaac-btw/AmericasLauncher-linux)
+with **everclear** and **PascalVODKA (GTX 10)** added as runners; see
+[launcher-linux/README.md](launcher-linux/README.md). VODKA's own native launcher is in `launcher/`.
+
 ## Status
 
 This build is merged but **not yet compiled or run here**: CI (`Build everclear`) builds
