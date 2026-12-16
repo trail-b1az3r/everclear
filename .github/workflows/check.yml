@@ -26,6 +26,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Use a long temp folder
+        # The default TEMP is an 8.3 short path (RUNNER~1). The launcher's and the NGX
+        # loader's path checks reject it as a redirect, so their tests would fail.
+        run: |
+          "TEMP=$env:RUNNER_TEMP" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
       - name: Check packaging with temporary release files
         run: .\scripts\tests\build-release.ps1
       - uses: actions/setup-node@v4
