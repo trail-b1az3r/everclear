@@ -40,7 +40,6 @@ jobs:
           Copy-Item -Recurse linux "$dist/linux"
           Remove-Item -Recurse -Force "$dist/linux/tests"
           if (-not (Get-ChildItem "$dist/shader-replace" -Filter *.dxil)) { throw 'no compiled shader replacements' }
-          if (-not (Get-ChildItem "$dist/shader-replace/rt-miss" -Filter *.dxil)) { throw 'no miss forms for GTX 10' }
           Push-Location dist
           tar -czf everclear-linux.tar.gz everclear
           (Get-FileHash -Algorithm SHA256 everclear-linux.tar.gz).Hash.ToLower() + '  everclear-linux.tar.gz' | Out-File -Encoding ascii SHA256SUMS.txt

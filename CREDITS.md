@@ -7,6 +7,8 @@ based on [MorizBrasco/amer](https://github.com/MorizBrasco/amer). The GTX 10 pac
 [cicicitroen/pascal-gtx10](https://github.com/cicicitroen/pascal-gtx10); the mesh-shader
 emulation (`third-party/meshemu`) is JamieTheAnything's meshemu.
 
+- **[isaac-btw/AmericasLauncher-linux](https://github.com/isaac-btw/AmericasLauncher-linux)** (GPL-3.0), maintained by crypticcfrost and contributors: the Linux launcher in `launcher-linux/`, with the everclear and PascalVODKA runners added.
+
 The credits of each upstream follow.
 
 # Credits
