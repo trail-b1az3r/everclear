@@ -1,4 +1,3 @@
-#include "view_heap_layout.hlsli"
 // 6539386abadf88c7, pixel: PS_PropFoliageDeferredTo_GBuffer_33e09f97_Wrapped
 // Paired with mesh shader 89a622617919c92a (MSNC_VS_PropFoliageSkinDeferred).
 #define FOLIAGE_JITTER_TABLE_B_OFF  224u

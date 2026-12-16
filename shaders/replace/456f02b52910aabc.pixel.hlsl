@@ -1,4 +1,3 @@
-#include "view_heap_layout.hlsli"
 // 456f02b52910aabc, pixel: PS_CompositeIndirectDrawBlend (DoF bicubic B-spline composite).
 // Drawn with vertex program e732a8b4bea4c0dd (VS_TileGridDefaultPass, 8x8 pixel tile grid)
 // into R16G16B16A16_FLOAT with SRC_ALPHA / INV_SRC_ALPHA RGB blend (write mask 0x7), no depth.
@@ -32,7 +31,8 @@ SamplerState s0 : register(s0, space0); // linear clamp
 SamplerState s1 : register(s1, space0); // point clamp
 SamplerState s2 : register(s2, space0); // trilinear clamp
 
-static const uint NULL_VIEW_SLOT = NULL_SLOT;
+static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_VIEW_SLOT = 999999u;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 

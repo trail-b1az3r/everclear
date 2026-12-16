@@ -110,8 +110,8 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -132,17 +132,11 @@ const OWN: u64 = LARGE / 2;
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds. 1 MiB (16 D3D12 tiles) balances slack vs tile-move churn
-/// (`256 KiB` caused 6.4x relocation churn and `NYS` idle gaps on 6 GB).
-const CHUNK: u64 = 1 << 20;
-/// Free runs of a large buffer looked at for room in chunks that already
-/// have memory ([`State::held_fit`]) before the first fit is taken.
-const FIT_LOOK: usize = 128;
+/// buffer holds.
+const CHUNK: u64 = 4 << 20;
 /// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own. Sized to 16 MiB (PR #3571,
-/// dividing `heaps::PC_HEAP = 64 MiB` evenly) to avoid 32 MiB external
-/// fragmentation and upload-heap churn stutters.
-const UPLOAD: u64 = 16 << 20;
+/// [`OWN_UPLOAD`] gets a buffer of its own.
+const UPLOAD: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
@@ -276,16 +270,6 @@ struct Upload {
     used: u64,
 }
 
-/// Objects removed from `State` during [`State::settle`] to be dropped
-/// after releasing `STATE` (and offloaded to `larp-reaper` on the submit path).
-#[allow(dead_code)]
-enum SettledDrop {
-    Span(crate::sparse::Span),
-    Buffer(Buffer),
-}
-// SAFETY: `ID3D12Resource`, `Sparse`, and `Span` are free-threaded / Send.
-unsafe impl Send for SettledDrop {}
-
 #[derive(Default)]
 struct State {
     /// By first slot.
@@ -296,9 +280,9 @@ struct State {
     pieces: BTreeMap<u64, Piece>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
     /// system ranges may meet each other's).
-    by_system: crate::host::FastMap<usize, Vec<u64>>,
+    by_system: HashMap<usize, Vec<u64>>,
     /// A buffer object's piece.
-    by_object: crate::host::FastMap<usize, u64>,
+    by_object: HashMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
@@ -313,10 +297,6 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Lock-free mirrors of `State::copies` non-empty and the earliest
-/// `State::resting` submission number so [`take`] skips `STATE` when idle.
-static HAS_COPIES: AtomicBool = AtomicBool::new(false);
-static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -355,10 +335,8 @@ impl State {
     }
 
     /// What waited for submissions that have now finished is free again.
-    /// Returns detached buffers/spans so the caller drops them outside `STATE`.
-    fn settle(&mut self) -> Vec<SettledDrop> {
+    fn settle(&mut self) {
         let finished = crate::host::submissions().1;
-        let mut dropped = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
@@ -367,9 +345,7 @@ impl State {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
                     }
-                    if let Some(span) = span {
-                        dropped.push(SettledDrop::Span(span));
-                    }
+                    drop(span);
                 }
                 Rest::Own(slot) => {
                     if let Some(b) = self.buffers.remove(&slot) {
@@ -384,14 +360,12 @@ impl State {
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
                         // Lists not yet run that still hold the host copy
-                        // keep the buffer; drop outside `STATE`.
-                        dropped.push(SettledDrop::Buffer(b));
+                        // keep the buffer.
+                        drop(b);
                     }
                 }
             }
         }
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
-        dropped
     }
 
     /// The first run of `n` free slots.
@@ -483,14 +457,12 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = self.held_fit(n);
-        if found.is_none() {
-            for (&slot, b) in &mut self.buffers {
-                let Some(free) = b.free.as_mut() else { continue };
-                if let Some(first) = take_units(free, n) {
-                    found = Some((slot, first));
-                    break;
-                }
+        let mut found = None;
+        for (&slot, b) in &mut self.buffers {
+            let Some(free) = b.free.as_mut() else { continue };
+            if let Some(first) = take_units(free, n) {
+                found = Some((slot, first));
+                break;
             }
         }
         let (slot, first) = match found {
@@ -519,31 +491,6 @@ impl State {
         Some((slot, offset, span))
     }
 
-    /// Room for `n` units in chunks of a reserved large buffer that have
-    /// memory already: its slot and first unit, taken. Each free run that
-    /// holds them is tried at its start and at its end (beside the next
-    /// piece), the first [`FIT_LOOK`] of a buffer. A piece placed so maps
-    /// nothing new, and the chunks a released piece left partly used fill
-    /// again before an empty one is mapped: the first fit alone took the
-    /// lowest free units, whether their chunk had memory or not.
-    fn held_fit(&mut self, n: u32) -> Option<(u32, u32)> {
-        let len = u64::from(n) * UNIT;
-        for (&slot, b) in &mut self.buffers {
-            let (Some(free), Some(sparse)) = (b.free.as_mut(), b.sparse.as_ref()) else { continue };
-            let tries = fit_tries(free, n, FIT_LOOK);
-            if tries.is_empty() {
-                continue;
-            }
-            let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
-            if let Some(i) = sparse.first_held(&ranges) {
-                let (run, at) = tries[i];
-                take_at(free, run, at, n);
-                return Some((slot, at));
-            }
-        }
-        None
-    }
-
     /// The piece at `address` is released: its space rests until the
     /// submissions started now have finished, and the staged views' entries
     /// of the views the title made of it end
@@ -566,7 +513,6 @@ impl State {
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -667,33 +613,6 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
     Some(first)
 }
 
-/// Where `n` units may go, from the first `most` free runs that hold them:
-/// (the run's first unit, the first unit taken), at the run's start and,
-/// where it is longer, at its end.
-fn fit_tries(free: &BTreeMap<u32, u32>, n: u32, most: usize) -> Vec<(u32, u32)> {
-    let mut tries = Vec::new();
-    for (&run, &len) in free.iter().filter(|&(_, &len)| len >= n).take(most) {
-        tries.push((run, run));
-        if len > n {
-            tries.push((run, run + len - n));
-        }
-    }
-    tries
-}
-
-/// Units `[at, at + n)` taken from the free run that starts at `run` (and
-/// holds them): what is left of the run before and after them stays free.
-fn take_at(free: &mut BTreeMap<u32, u32>, run: u32, at: u32, n: u32) {
-    let Some(len) = free.remove(&run) else { return };
-    debug_assert!(run <= at && at + n <= run + len);
-    if at > run {
-        free.insert(run, at - run);
-    }
-    if run + len > at + n {
-        free.insert(at + n, run + len - at - n);
-    }
-}
-
 /// Units `[first, first + n)` free again, joined with their neighbours.
 fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
     if let Some((&a, &len)) = free.range(..first).next_back()
@@ -745,11 +664,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    let settled_drop;
     let (address, id) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
-        settled_drop = s.settle();
+        s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
@@ -805,9 +723,6 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id)
     };
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -816,31 +731,6 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
     Some(address)
-}
-
-/// For the card memory summary (`crate::cardmem`): the bytes of live
-/// pieces in large buffers, of pieces in buffers of their own, the bytes
-/// resting until their submissions finish, and the large buffers. Against
-/// the pool's count (the chunks mapped) it shows what the chunks hold
-/// that no piece uses.
-pub(crate) fn held() -> [u64; 4] {
-    let g = state();
-    let Some(s) = g.as_ref() else { return [0; 4] };
-    let mut out = [0u64; 4];
-    for p in s.pieces.values() {
-        let own = s.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
-        out[usize::from(own)] += p.len;
-    }
-    out[2] = s
-        .resting
-        .iter()
-        .map(|(_, r)| match r {
-            Rest::Units(_, _, n, _) => u64::from(*n) * UNIT,
-            Rest::Own(slot) => s.buffers.get(slot).map_or(0, |b| u64::from(b.slots) * LARGE),
-        })
-        .sum();
-    out[3] = s.buffers.values().filter(|b| b.free.is_some()).count() as u64;
-    out
 }
 
 /// The piece made at `address` was not used after all (the title's
@@ -908,7 +798,6 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         at: offset_in + at,
         len: len as u64,
     });
-    HAS_COPIES.store(true, Ordering::Release);
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -940,22 +829,13 @@ fn release_room(len: u64) {
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    if !HAS_COPIES.load(Ordering::Acquire)
-        && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
-    {
-        return Vec::new();
-    }
     let mut g = state();
     let Some(s) = g.as_mut() else { return Vec::new() };
-    let settled_drop = s.settle();
+    s.settle();
     let copies = std::mem::take(&mut s.copies);
-    HAS_COPIES.store(false, Ordering::Release);
     let had = s.bytes;
     s.bytes = 0;
     drop(g);
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
     if had != 0 {
         DRAINED.notify_all();
     }
@@ -1283,7 +1163,7 @@ mod at {
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
-    // 54: the copy queue's waits for tile mappings, which it no longer has.
+    pub(super) const COPY_WAITS: usize = 54;
     pub(super) const RECTS_GONE: usize = 55;
     pub(super) const COUNTS: usize = 56;
 }
@@ -1299,6 +1179,11 @@ fn add(i: usize, n: u64) {
     let _ = (i, n, &FRAME);
 }
 
+/// The copy queue was told to wait for tile mappings of the pieces'
+/// buffers before a submission's copies (`Host::copies_behind_tiles`).
+pub(crate) fn copies_waited() {
+    add(COPY_WAITS, 1);
+}
 
 /// The rectangle expansion found a piece's system copy gone at submission
 /// (`crate::draw`): its vertices were zeroed.
@@ -1538,7 +1423,7 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
          tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
-         {:.2}, unmapped {:.2}; since the start: pieces refused for \
+         {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
          MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
@@ -1548,6 +1433,7 @@ pub(crate) fn report(frames: f64) {
         n.mapped,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
+        per(COPY_WAITS),
         n.refused,
         n.whole,
         mib(on_steps[0]),
@@ -1627,40 +1513,5 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{CHUNK, LARGE, UNIT, fit_tries, give, take_at, take_units};
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn chunk_is_1_mib_aligned_to_tiles_and_divides_large_buffer() {
-        const TILE: u64 = 64 << 10;
-        assert_eq!(CHUNK, 1 << 20);
-        assert_eq!(CHUNK % TILE, 0);
-        assert_eq!(CHUNK / TILE, 16);
-        assert_eq!(LARGE % CHUNK, 0);
-        assert!(LARGE / CHUNK <= u64::from(u32::MAX));
-        assert_eq!(CHUNK % UNIT, 0);
-    }
-
-    #[test]
-    fn a_piece_tries_each_free_run_at_its_start_and_its_end_and_takes_only_its_units() {
-        // Runs: 0..4, 10..30, 40..42 (too short for 3).
-        let mut free = BTreeMap::from([(0, 4), (10, 20), (40, 2)]);
-        assert_eq!(fit_tries(&free, 3, 8), vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
-        assert_eq!(fit_tries(&free, 3, 1), vec![(0, 0), (0, 1)]);
-        // Taken at a run's end: the start stays free; in its middle: both sides.
-        take_at(&mut free, 10, 27, 3);
-        assert_eq!(free, BTreeMap::from([(0, 4), (10, 17), (40, 2)]));
-        take_at(&mut free, 10, 12, 3);
-        assert_eq!(free, BTreeMap::from([(0, 4), (10, 2), (15, 12), (40, 2)]));
-        // Given back, the units join their neighbours again.
-        give(&mut free, 12, 3);
-        give(&mut free, 27, 3);
-        assert_eq!(free, BTreeMap::from([(0, 4), (10, 20), (40, 2)]));
-        assert_eq!(take_units(&mut free, 5), Some(10));
     }
 }

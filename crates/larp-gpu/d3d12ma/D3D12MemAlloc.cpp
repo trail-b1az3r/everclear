@@ -1055,18 +1055,6 @@ static void AddDetailedStatisticsUnusedRange(DetailedStatistics& inoutStats, UIN
 #ifndef _D3D12MA_MUTEX
 
 #ifndef D3D12MA_MUTEX
-#ifdef _WIN32
-    class Mutex
-    {
-    public:
-        Mutex() { InitializeSRWLock(&m_Lock); }
-        void Lock() { AcquireSRWLockExclusive(&m_Lock); }
-        void Unlock() { ReleaseSRWLockExclusive(&m_Lock); }
-
-    private:
-        SRWLOCK m_Lock;
-    };
-#else
     class Mutex
     {
     public:
@@ -1076,7 +1064,6 @@ static void AddDetailedStatisticsUnusedRange(DetailedStatistics& inoutStats, UIN
     private:
         std::mutex m_Mutex;
     };
-#endif
     #define D3D12MA_MUTEX Mutex
 #endif
 
@@ -4893,12 +4880,8 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    // larp: m_ListsCount, not 0 as released: VulkanMemoryAllocator's fix 59734bb (its issue #343) for
-    // the same function. FindFreeBlock leaves the index alone when no list of a larger size class holds
-    // a block, and from 0 the full search at the end then walked every free block of the heap, each of
-    // them too small for the request. Results are the same; a heap with no room says so at once.
-    UINT32 nextListIndex = m_ListsCount;
-    UINT32 prevListIndex = m_ListsCount;
+    UINT32 nextListIndex = 0;
+    UINT32 prevListIndex = 0;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 
@@ -5010,7 +4993,8 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     // larp: a list below allocSize's holds only blocks smaller than allocSize (a block's list grows
     // with its size), and when FindFreeBlock finds no block from sizeForNextList's list on, those
     // lists are all empty: neither can hold the allocation, so only the lists between are searched,
-    // with the same result.
+    // with the same result. In a pool of many heaps with fragmented free space every heap that could
+    // not take a texture walked every free block it has, 15 ms a frame in a trace.
     UINT32 searchEnd = m_ListsCount;
     if (g_LarpTlsfNarrowSearch.load(std::memory_order_relaxed))
     {
@@ -5859,16 +5843,6 @@ public:
         const ALLOCATION_DESC& allocDesc,
         size_t allocationCount,
         Allocation** pAllocations);
-
-    // larp: fullest-first compaction allocation skipping `excludeHeap` and
-    // blocks with fewer than `minTakenBytes` currently allocated.
-    HRESULT AllocateDenser(
-        UINT64 size,
-        UINT64 alignment,
-        const ALLOCATION_DESC& allocDesc,
-        ID3D12Heap* excludeHeap,
-        UINT64 minTakenBytes,
-        Allocation** pAllocation);
 
     void Free(Allocation* hAllocation);
 
@@ -8738,56 +8712,6 @@ HRESULT BlockVector::Allocate(
     return hr;
 }
 
-// larp: allocate inside this pool from a non-empty block other than
-// `excludeHeap` whose currently taken bytes are >= `minTakenBytes`, searching
-// in ascending free-space (fullest-first) order without allocating a new heap.
-HRESULT BlockVector::AllocateDenser(
-    UINT64 size,
-    UINT64 alignment,
-    const ALLOCATION_DESC& allocDesc,
-    ID3D12Heap* excludeHeap,
-    UINT64 minTakenBytes,
-    Allocation** pAllocation)
-{
-    if (size + D3D12MA_DEBUG_MARGIN > m_PreferredBlockSize)
-    {
-        return E_OUTOFMEMORY;
-    }
-
-    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
-    SortByFreeSize();
-
-    for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
-    {
-        NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
-        D3D12MA_ASSERT(pCurrBlock);
-        if (pCurrBlock->GetHeap() == excludeHeap || pCurrBlock->m_pMetadata->IsEmpty())
-        {
-            continue;
-        }
-        const UINT64 blockSize = pCurrBlock->m_pMetadata->GetSize();
-        const UINT64 freeSize = pCurrBlock->m_pMetadata->GetSumFreeSize();
-        const UINT64 blockTaken = blockSize >= freeSize ? (blockSize - freeSize) : 0;
-        if (blockTaken < minTakenBytes)
-        {
-            continue;
-        }
-        HRESULT hr = AllocateFromBlock(
-            pCurrBlock,
-            size,
-            alignment,
-            allocDesc.Flags,
-            allocDesc.pPrivateData,
-            ALLOCATION_FLAG_STRATEGY_MIN_MEMORY,
-            pAllocation);
-        if (SUCCEEDED(hr))
-        {
-            return hr;
-        }
-    }
-    return E_OUTOFMEMORY;
-}
-
 void BlockVector::Free(Allocation* hAllocation)
 {
     NormalBlock* pBlockToDelete = NULL;
@@ -8813,9 +8737,8 @@ void BlockVector::Free(Allocation* hAllocation)
         // pBlock became empty after this deallocation.
         if (pBlock->m_pMetadata->IsEmpty())
         {
-            // larp: release empty explicit-size pool blocks immediately so
-            // phantom empty blocks never pin VRAM or lock compaction hysteresis.
-            if ((m_HasEmptyBlock || budgetExceeded || m_ExplicitBlockSize) &&
+            // Already has empty Allocation. We don't want to have two, so delete this one.
+            if ((m_HasEmptyBlock || budgetExceeded) &&
                 blockCount > m_MinBlockCount)
             {
                 pBlockToDelete = pBlock;
@@ -10252,30 +10175,6 @@ void Pool::GetStatistics(Statistics* pStats)
     D3D12MA_ASSERT(pStats);
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->GetStatistics(*pStats);
-}
-
-// larp: fullest-first compaction allocation skipping `excludeHeap` and blocks
-// sparser than `minTakenBytes`.
-HRESULT Pool::AllocateDenser(
-    const ALLOCATION_DESC* pAllocDesc,
-    const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
-    ID3D12Heap* excludeHeap,
-    UINT64 minTakenBytes,
-    Allocation** ppAllocation)
-{
-    if (!pAllocDesc || !pAllocInfo || !ppAllocation || pAllocInfo->SizeInBytes == 0)
-    {
-        return E_INVALIDARG;
-    }
-    *ppAllocation = NULL;
-    BlockVector* const bv = m_Pimpl->GetBlockVector();
-    if (!bv)
-    {
-        return E_FAIL;
-    }
-    const UINT64 alignment = pAllocInfo->Alignment ? pAllocInfo->Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
-    return bv->AllocateDenser(pAllocInfo->SizeInBytes, alignment, *pAllocDesc, excludeHeap, minTakenBytes, ppAllocation);
 }
 
 void Pool::CalculateStatistics(DetailedStatistics* pStats)

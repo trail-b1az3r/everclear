@@ -328,7 +328,20 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             )),
         _ => Err(unsupported(inst.machine.offset, "an interpolation operand")),
     };
-    // A VGPR value's barycentric kind and index, following unmodified `v_mov_b32` copies.
+    // A VGPR value's barycentric kind and index, if it is one as loaded.
+    let barycentric = |v: Option<Value>| match v.and_then(input_of) {
+        Some(Input::Barycentric { kind, index }) => Some((kind, index)),
+        _ => None,
+    };
+
+    let mut io = Io {
+        inputs: inputs.clone(),
+        initialized_sgprs: match &native.io {
+            StageIo::Cs(cs) => Some(cs.initialized_sgprs()),
+            _ => None,
+        },
+        ..Io::default()
+    };
     let defs: std::collections::HashMap<Value, Site> = p
         .blocks
         .iter()
@@ -341,41 +354,6 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
         })
         .collect();
-    let barycentric = |mut v: Option<Value>| {
-        for _ in 0..8 {
-            let val = v?;
-            if let Some(Input::Barycentric { kind, index }) = input_of(val) {
-                return Some((kind, index));
-            }
-            let &(b, i) = defs.get(&val)?;
-            let inst = &p.blocks[b].insts[i];
-            if inst.name() != "v_mov_b32" {
-                return None;
-            }
-            let Fields::Valu(vf) = &inst.fields else {
-                return None;
-            };
-            if vf.abs != 0 || vf.neg != 0 || vf.opsel != 0 || vf.clamp || vf.omod != 0
-                || vf.sdwa.is_some() || vf.dpp.is_some()
-            {
-                return None;
-            }
-            let [Operand::Vector { reg, .. }] = vf.src.as_slice() else {
-                return None;
-            };
-            v = inst.read(Reg::V(*reg));
-        }
-        None
-    };
-
-    let mut io = Io {
-        inputs: inputs.clone(),
-        initialized_sgprs: match &native.io {
-            StageIo::Cs(cs) => Some(cs.initialized_sgprs()),
-            _ => None,
-        },
-        ..Io::default()
-    };
     let phis: std::collections::HashMap<Value, (usize, usize)> = p
         .blocks
         .iter()
@@ -606,23 +584,6 @@ impl Halves<'_> {
         out: &mut Vec<Site>,
     ) -> Result<(), &'static str> {
         if let Some(&site) = self.defs.get(&v) {
-            let inst = &self.p.blocks[site.0].insts[site.1];
-            if inst.name() == "v_mov_b32"
-                && let Fields::Valu(vf) = &inst.fields
-                && vf.abs == 0
-                && vf.neg == 0
-                && vf.opsel == 0
-                && !vf.clamp
-                && vf.omod == 0
-                && vf.sdwa.is_none()
-                && vf.dpp.is_none()
-                && let [Operand::Vector { reg, .. }] = vf.src.as_slice()
-                && let Some(src_v) = inst.read(Reg::V(*reg))
-                && !seen.contains(&v)
-            {
-                seen.push(v);
-                return self.sites(src_v, seen, out);
-            }
             if !out.contains(&site) {
                 out.push(site);
             }

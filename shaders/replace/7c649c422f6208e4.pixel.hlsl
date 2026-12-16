@@ -1,507 +1,535 @@
-// 7c649c422f6208e4, pixel: PS_Composite v4 (Direct Root CBV LDC + Wave-Uniform Hoisting).
-// 100% identical ISG1/OSG1 signatures; bit-exact (0 pixel diff, 0 NaN) vs v3.14-opt2.
-// Upgrades over v3.14-opt2:
-//   1. Binds promoted Direct Root CBVs `cb128/cb129/cb130, space1` with 4-bit row shifts
-//      from `ud[2].w` (`USER_DIRECT_SHIFTS`), replacing ~83 `rawBufferLoad` + descriptor-heap
-//      indirections with 1-cycle Ada constant-cache `LDC` loads and freeing long-lived
-//      `cb_slot`/`cb_base` VGPRs across the entire shader.
-//   2. Hoists provably wave-uniform descriptor indices and buffer/LUT loads via
-//      `WaveReadLaneFirst` so ptxas places them in Ada uniform registers (`UR`) and issues
-//      1 scalar load per warp instead of 32 lanes.
-//   3. Strips mathematically proven `0 * Inf`-impossible `legacy_mul` guards (bounded
-//      denominators `>= 1e-6`/`>= 1e-3` and finite constant multiplies) while keeping every
-//      guard where `0 * Inf` is reachable (e.g. `log2(0)`).
-//   4. Preserves ALL v3.14-opt2 wins: split Y/X gradient, bloom/bilateral overlap, `bn_xy`
-//      reuse, local handles, `.Sample(_13, ...)` on `_2532`, and flattened 1D LUT spline.
+// 7c649c422f6208e4, pixel: Final full-screen post-process pass (1 fullscreen triangle from VS 7affbd5bbaa830f3,
+// no depth test, no blend, writes SV_Target0).
+//
+// Interface (matches translation 1:1):
+// - b0, space0: UserData (12 dwords): ud[2].x = slot 0 table (A), ud[2].y = slot 1 table (B)
+// - t252, space1: descriptor table slot lists
+// - t253, space1: per-slot raw buffer view byte shifts
+// - s0, s1, s2, space0: immediate static samplers
+// - ISG1: SV_Position0 (reg 0, xyzw, noperspective, xy used), TEXCOORD0 (reg 1, xyzw, linear, xyz used),
+//         TEXCOORD1 (reg 2, x, linear, x used)
+// - OSG1: SV_Target0 (reg 0, xyzw)
+//
+// Sprint 6 optimizations vs Sprint 5 SPIRV-Cross baseline (2,485 DXIL lines / 1,874 IR insts):
+// - Eliminates all 50 v_mul_legacy_f32 5-inst select emulations (preserving NaN-safe p == 0 guard in pow).
+// - Eliminates all 11 med3 NaN-check emulations, 13 max_zero selects, 4 manual sign bit-hacks, and 18 (-0.0f) negs.
+// - Eliminates duplicate blue-noise 2D-array textureLoad (shared between bloom jitter and final output dither).
+// - Sinks the entire legacy auto-exposure block (180 lines, full-screen tex sample, 2x 1D LUT samples, 6 CBV loads)
+//   into the uniform `!useTonemap3D` branch where its result is exclusively consumed.
+// - Sinks full-res depth texture sample + linearization into the uniform `useTonemap3D && toneCount >= 1` branch
+//   where linear depth is exclusively consumed.
+// - Collapses 160 lines of nested 1D LUT RGB control flow into a clean helper, merges duplicate uniform branches,
+//   and narrows/combines CBV loads (Load2/Load3, single Load4 at cb500+44 for sRGB params).
 
-#include "view_heap_layout.hlsli"
-
-// ud[2].x = Table A (dword 8), .y = Table B (dword 9), .z = USER_ZERO (dword 10),
-// .w = USER_DIRECT_SHIFTS (dword 11: nibbles 0..2 = 16-byte row shifts for cb128..cb130).
-cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
-
-// Promoted Direct Root CBVs (matching stock 7c649c42 translation `lists = false`):
-//   cb128 (idx 0, shift nibble 0): Table B +0x540 (1344u, entry 42) — main composite CB
-//   cb129 (idx 1, shift nibble 1): Table B +0x500 (1280u, entry 40) — sRGB/dither CB
-//   cb130 (idx 2, shift nibble 2): Table B +0x520 (1312u, entry 41) — bloom jitter CB
-cbuffer DirectCb0 : register(b128, space1) { uint4 cb0_rows[112]; };
-cbuffer DirectCb1 : register(b129, space1) { uint4 cb1_rows[24]; };
-cbuffer DirectCb2 : register(b130, space1) { uint4 cb2_rows[24]; };
-
-ByteAddressBuffer _9 : register(t252, space1);    // the tables' lists of view slots
-ByteAddressBuffer _10 : register(t253, space1);   // per slot, the raw view's shift
-
-SamplerState _12 : register(s0, space0);
-SamplerState _13 : register(s1, space0);
-SamplerState _14 : register(s2, space0);
-
-ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
-#define CB4(off) asfloat(cb0_rows[s0 + ((off##u) >> 4u)])
-#define CB1_X(off) asfloat(cb0_rows[s0 + ((off##u) >> 4u)].x)
-#define CB1_W(off) asfloat(cb0_rows[s0 + ((off##u) >> 4u)].w)
-Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
-Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
-Texture1D<float4> heap_tex1d(uint i) { Texture1D<float4> r = ResourceDescriptorHeap[i]; return r; }
-Texture3D<float4> heap_tex3d(uint i) { Texture3D<float4> r = ResourceDescriptorHeap[i]; return r; }
-Texture2DArray<float4> heap_tex2darr(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
-
-uint table_slot(uint base, uint off_bytes)
+cbuffer UserData : register(b0, space0)
 {
-    return min(_9.Load(((base + off_bytes) >> 5u) << 2u), NULL_SLOT);
-}
-
-float max_zero(float x) { return x > 0.0f ? x : 0.0f; }
-float med3_fast(float a, float b, float c) { return max(min(a, b), min(max(a, b), c)); }
-float sign_exact(float x) { return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f); }
-
-float eval_lut1d_spline(float x, float4 bounds, float2 slopes, float scale, float bias, Texture1D<float4> tex_2c0)
-{
-    if (x < bounds.x)
-        return mad(slopes.x, x - bounds.x, bounds.z);
-    if (x > bounds.y)
-        return mad(slopes.y, x - bounds.y, bounds.w);
-    return tex_2c0.SampleLevel(_13, mad(scale, x, bias), 0.0f).x;
-}
-
-struct SPIRV_Cross_Input
-{
-    float4 gl_FragCoord : SV_Position;
-    float4 TEXCOORD : TEXCOORD0;
-    float TEXCOORD_1 : TEXCOORD1;
+    uint4 ud[3];
 };
 
-struct SPIRV_Cross_Output
+ByteAddressBuffer t_tables : register(t252, space1);
+ByteAddressBuffer t_shifts : register(t253, space1);
+
+SamplerState s0 : register(s0, space0);
+SamplerState s1 : register(s1, space0);
+SamplerState s2 : register(s2, space0);
+
+static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_VIEW_SLOT = 999999u;
+static const uint SHIFT_MAX_SLOT = 2097151u;
+static const uint RAW_MAX_OFFSET = 2147483584u;
+
+uint table_word(uint table_base, uint byte_off)
 {
-    float4 SV_Target : SV_Target0;
-};
+    return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
+}
 
-SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
+uint view_slot(uint table_base, uint byte_off)
 {
-    float2 frag_xy = stage_input.gl_FragCoord.xy;
-    float2 uv = stage_input.TEXCOORD.xy;
-    float tex_z = stage_input.TEXCOORD.z;
-    float tex_1 = stage_input.TEXCOORD_1;
+    return min(table_word(table_base, byte_off), NULL_VIEW_SLOT);
+}
 
-    uint4 _498 = ud[2];
-    uint _515 = _498.x;
-    uint _499 = _498.y;
-    uint dshifts = _498.w;
-    uint s0 = dshifts & 15u;
-    uint s1 = (dshifts >> 4u) & 15u;
-    uint s2 = (dshifts >> 8u) & 15u;
+ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
+{
+    uint w = table_word(table_base, byte_off);
+    bool hi = (w >> 31u) != 0u;
+    base_off = hi ? (w << 4u) : 0u;
+    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
+    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
+    return buf;
+}
 
-    // Issue depth (B+0x400), main HDR (B+0x4c0), and exposure LUT (B+0x80) fetches upfront to overlap latency.
-    float depth_raw = heap_tex2d(table_slot(_499, 1024u)).SampleLevel(_12, uv, 0.0f).x;
-    float3 hdr_rgb = heap_tex2d(table_slot(_499, 1216u)).Sample(_13, uv).xyz;
-    uint _776 = table_slot(_499, 128u);
-    Texture2D<float4> tex_776_grad = heap_tex2d(_776);
-    float3 _780 = tex_776_grad.Load(int3(2, 0, 0)).xyz;
-    float3 _974 = tex_776_grad.Load(int3(3, 0, 0)).xyz;
+uint raw_shift(uint word)
+{
+    return t_shifts.Load(min(word, SHIFT_MAX_SLOT) << 2u);
+}
 
-    // Linear depth _748
-    float2 _647_zw = CB4(0).zw;
-    float _33 = 1.0f / ((_647_zw.y + 1.0f) - depth_raw);
-    float _748 = ((_647_zw.x == 0.0f) || (_33 == 0.0f)) ? 0.0f : (_647_zw.x * _33);
+#define CB4(off) asfloat(cb.Load4(min(cbBase + (off##u), RAW_MAX_OFFSET)))
+#define CB3(off) asfloat(cb.Load3(min(cbBase + (off##u), RAW_MAX_OFFSET)))
+#define CB2(off) asfloat(cb.Load2(min(cbBase + (off##u), RAW_MAX_OFFSET)))
+#define CB1(off) asfloat(cb.Load(min(cbBase + (off##u), RAW_MAX_OFFSET)))
 
-    // --- Y-gradient (loads ONLY Y-gradient rows, folds into hdr_rgb immediately to cut peak live regs) ---
-    float _769 = CB1_X(800);
-    float4 _665 = CB4(656);
-    float4 _685 = CB4(672);
-    float4 _705 = CB4(688);
-    float4 _725 = CB4(704);
-    float4 _620 = CB4(784);
-    float4 _838 = CB4(720);
+float med3(float x, float a, float b)
+{
+    return clamp(x, min(a, b), max(a, b));
+}
 
-    float _744 = saturate(saturate(_725.x * saturate(uv.y - _685.w)) - _705.w);
-    float _789 = saturate(_665.w + saturate(_725.y * uv.y));
+float3 safe_log2(float3 x)
+{
+    float3 result = select((x > 0.0f) & isfinite(x), log2(x), -126.0f);
+    return select(isfinite(result), result, -126.0f);
+}
 
-    float3 y_lo = max(_769, mad(_725.z, _780.x, _665.xyz));
-    float3 y_md = max(_769, mad(_725.w, _780.y, _685.xyz));
-    float3 y_hi = max(_769, mad(_838.x, _780.z, _705.xyz));
-
-    float3 y_mid = mad(_620.z, mad(y_hi + y_lo, 0.5f, -y_md), y_md);
-    float3 y_a = mad(y_mid - y_lo, _789, y_lo);
-    float3 y_b = mad(y_hi - y_mid, _744, y_mid);
-    float3 col_y = mad(y_b - y_a, uv.y, y_a) * hdr_rgb;
-
-    // --- X-gradient (all Y-gradient constants _665/_685/_705/_725/_780 are now dead!) ---
-    float4 _858 = CB4(736);
-    float4 _878 = CB4(752);
-    float4 _898 = CB4(768);
-
-    float _972 = saturate(saturate(_898.y * saturate(uv.x - _878.x)) - _898.x);
-    float _983 = saturate(_858.x + saturate(_898.z * uv.x));
-
-    float3 x_lo = max(_769, mad(_898.w, _974.x, _838.yzw));
-    float3 x_md = max(_769, mad(_620.x, _974.y, _858.yzw));
-    float3 x_hi = max(_769, mad(_620.y, _974.z, _878.yzw));
-
-    float3 x_mid = mad(_620.w, mad(x_hi + x_lo, 0.5f, -x_md), x_md);
-    float3 x_a = mad(x_mid - x_lo, _983, x_lo);
-    float3 x_b = mad(x_hi - x_mid, _972, x_mid);
-    float3 col_xy = col_y * mad(x_b - x_a, uv.x, x_a);
-
-    // --- Vignette falloff (row 0x260) ---
-    float4 _2181 = CB4(608);
-    float _2185 = _2181.w;
-    float _1336_f = 0.0f;
-    if (asuint(_2185) != 0u)
+float eval_lut1d(float x, float4 p, float2 slopes, float2 lutUV, Texture1D<float4> lut)
+{
+    if (x < p.x)
     {
-        float4 _1228 = CB4(592);
-        float4 _1248 = CB4(624);
-        float4 _1262 = CB4(640);
-        float _78 = uv.x - _1228.x;
-        float _79 = uv.y - _1228.y;
-        float _1277 = _1228.w * mad(_1248.w, _79, _1248.z * _78);
-        float _1281 = _1228.z * mad(_1248.y, _79, _1248.x * _78);
-        float _1293 = max_zero(_1262.w * mad(_1281, _1281, mad(_1277, _1277, -_1262.x)));
-        float _1330;
-        if (1.0f > _1293)
+        return mad(slopes.x, x - p.x, p.z);
+    }
+    if (x > p.y)
+    {
+        return mad(slopes.y, x - p.y, p.w);
+    }
+    return lut.SampleLevel(s1, mad(lutUV.x, x, lutUV.y), 0.0f).x;
+}
+
+struct PSInput
+{
+    noperspective float4 svPos : SV_Position; // reg 0: xyzw (xy used)
+    linear        float4 tc0   : TEXCOORD0;   // reg 1: xyzw (xyz used)
+    linear        float  tc1   : TEXCOORD1;   // reg 2: x
+};
+
+float4 main(PSInput inp) : SV_Target0
+{
+    const uint tabA = ud[2].x;
+    const uint tabB = ud[2].y;
+    const float2 uv = inp.tc0.xy;
+
+    // Main post-process constant buffer (table B + 0x540).
+    uint cbBase;
+    ByteAddressBuffer cb = open_cbv(tabB, 1344u, cbBase);
+
+    const float4 r510 = CB4(1296); // 0x510: .y = useTonemap3D, .w = power curve exponent
+    const bool useTonemap3D = (asuint(r510.y) != 0u);
+
+    // Spatial vertical & horizontal 3-stop grading gradients (rows 0x290..0x320 + texels (2,0) & (3,0) of B + 0x80).
+    const float4 r310  = CB4(784);
+    const float4 r290  = CB4(656);
+    const float4 r2a0  = CB4(672);
+    const float4 r2b0  = CB4(688);
+    const float4 r2c0  = CB4(704);
+    const float4 r2d0  = CB4(720);
+    const float4 r2e0  = CB4(736);
+    const float4 r2f0  = CB4(752);
+    const float4 r300  = CB4(768);
+    const float  cb320 = CB1(800);
+
+    Texture2D<float4> sceneTex = ResourceDescriptorHeap[view_slot(tabB, 1216u)];
+    float3 sceneRGB = sceneTex.Sample(s1, uv).rgb;
+
+    Texture2D<float4> lutParamTex = ResourceDescriptorHeap[view_slot(tabB, 128u)];
+    float3 t20 = lutParamTex.Load(int3(2, 0, 0)).rgb;
+    float3 t30 = lutParamTex.Load(int3(3, 0, 0)).rgb;
+
+    float tY0 = saturate(r290.w + saturate(r2c0.y * uv.y));
+    float tY1 = saturate(saturate(r2c0.x * saturate(uv.y - r2a0.w)) - r2b0.w);
+    float3 yA = max(cb320, mad(r2c0.z, t20.x, r290.xyz));
+    float3 yB = max(cb320, mad(r2c0.w, t20.y, r2a0.xyz));
+    float3 yC = max(cb320, mad(r2d0.x, t20.z, r2b0.xyz));
+    float3 yMid  = mad(r310.z, mad(yC + yA, 0.5f, -yB), yB);
+    float3 yLow  = mad(yMid - yA, tY0, yA);
+    float3 yHigh = mad(yC - yMid, tY1, yMid);
+    float3 gradY = mad(yHigh - yLow, uv.y, yLow);
+
+    float tX0 = saturate(r2e0.x + saturate(r300.z * uv.x));
+    float tX1 = saturate(saturate(r300.y * saturate(uv.x - r2f0.x)) - r300.x);
+    float3 xA = max(cb320, mad(r300.w, t30.x, r2d0.yzw));
+    float3 xB = max(cb320, mad(r310.x, t30.y, r2e0.yzw));
+    float3 xC = max(cb320, mad(r310.y, t30.z, r2f0.yzw));
+    float3 xMid  = mad(r310.w, mad(xC + xA, 0.5f, -xB), xB);
+    float3 xLow  = mad(xMid - xA, tX0, xA);
+    float3 xHigh = mad(xC - xMid, tX1, xMid);
+    float3 gradX = mad(xHigh - xLow, uv.x, xLow);
+
+    float3 color = (gradY * sceneRGB) * gradX;
+
+    // Vignette falloff (row 0x260) and optional blur/bloom pre-blend (row 0x50).
+    const float2 r050 = CB2(80);
+    const float4 r260 = CB4(608);
+    float vigWeight = 0.0f;
+    [branch]
+    if (asuint(r260.w) != 0u)
+    {
+        float4 r250 = CB4(592);
+        float4 r270 = CB4(624);
+        float4 r280 = CB4(640);
+        float2 d = uv - r250.xy;
+        float vx = r250.z * mad(r270.y, d.y, r270.x * d.x);
+        float vy = r250.w * mad(r270.w, d.y, r270.z * d.x);
+        float dist = max(r280.w * mad(vx, vx, mad(vy, vy, -r280.x)), 0.0f);
+        float falloff;
+        if (dist < 1.0f)
         {
-            _1330 = 1.0f - exp2(-10.0f * _1293);
+            falloff = 1.0f - exp2(-10.0f * dist);
         }
         else
         {
-            float _89 = _1293 - 1.0f;
-            _1330 = 0.9980499744415283203125f + ((0.0f < _89) ? exp2(10.0f * (_1293 - 2.0f)) : 0.0f);
+            falloff = 0.9980499744415283203125f + ((dist > 1.0f) ? exp2(10.0f * (dist - 2.0f)) : 0.0f);
         }
-        _1336_f = _2185 * _1330;
+        vigWeight = r260.w * falloff;
     }
 
-    float2 _1094 = CB4(80).xy;
-    float3 c_1370 = col_xy;
-    if (asuint(_1094.x) != 0u)
+    [branch]
+    if (asuint(r050.x) != 0u)
     {
-        float _1356 = saturate(mad(saturate(_1336_f), _1094.y, _1094.x));
-        float3 _1359 = heap_tex2d(table_slot(_499, 1152u)).Sample(_13, uv).xyz;
-        c_1370 = mad(_1359 - col_xy, _1356, col_xy);
+        float blendT = saturate(mad(saturate(vigWeight), r050.y, r050.x));
+        Texture2D<float4> blurTex = ResourceDescriptorHeap[view_slot(tabB, 1152u)];
+        float3 blurRGB = blurTex.Sample(s1, uv).rgb;
+        color = mad(blurRGB - color, blendT, color);
     }
 
-    // Exposure scale from A +0x80
-    uint _1377 = _9.Load(((_515 + 128u) >> 5u) << 2u);
-    float _1392 = asfloat(heap_bab(min(_1377, NULL_SLOT)).Load(_10.Load(min(_1377, 2097151u) << 2u)));
-    float3 c_1400 = _1392 * c_1370;
-    float _1412 = mad(0.07209999859333038330078125f, c_1400.z, mad(0.2125000059604644775390625f, c_1400.x, 0.7153999805450439453125f * c_1400.y));
-    float2 _3830 = CB4(1120).xy;
-    float _3881 = saturate(mad(0.039999999105930328369140625f / (0.039999999105930328369140625f + _1412), _3830.x, _3830.y));
+    // Pre-exposure scale (table A + 0x80) and scene luminance.
+    uint expWord = table_word(tabA, 128u);
+    ByteAddressBuffer expBuf = ResourceDescriptorHeap[min(expWord, NULL_VIEW_SLOT)];
+    const float expScale = asfloat(expBuf.Load(raw_shift(expWord)));
+    color *= expScale;
 
-    // --- Auto-exposure / adaptation blend (merged single `if (_738)`!) ---
-    bool _738 = cb0_rows[s0 + 65u].x != 0u;
-    float _1459;
-    float _1504;
-    if (_738)
+    const float luma = mad(0.07209999859333038330078125f, color.b,
+                           mad(0.2125000059604644775390625f, color.r,
+                               0.7153999805450439453125f * color.g));
+    const float lumaTerm = 0.039999999105930328369140625f * rcp(0.039999999105930328369140625f + luma);
+
+    // Apply vignette color tint.
+    [branch]
+    if (asuint(r260.w) != 0u)
     {
-        float2 b0 = heap_buf(table_slot(_499, 0u)).Load(0u).xy;
-        _1459 = saturate(b0.x);
-        _1504 = saturate(b0.y);
-    }
-    else
-    {
-        float2 r3e0 = CB4(992).zw;
-        _1459 = saturate(r3e0.x);
-        _1504 = saturate(r3e0.y);
+        color = mad(mad(r260.xyz, color, -color), vigWeight, color);
     }
 
-    float _2153_f = tex_z;
-    if ((asuint(_1504) | asuint(_1459)) != 0u)
-    {
-        float3 _1532 = heap_tex2d(table_slot(_499, 256u)).Sample(_13, uv).xyz;
-        float2 _1558_yz = CB4(1072).yz;
-        float3 s1532 = _1392 * _1532;
-        float _1575 = mad(0.07209999859333038330078125f, s1532.z, mad(0.2125000059604644775390625f, s1532.x, 0.7153999805450439453125f * s1532.y));
-        float _1590 = med3_fast(_1575, _1558_yz.x, _1558_yz.y);
-        float4 _1860 = CB4(1056);
+    // Blue-noise 2D array (table A + 0x2a0) & temporal slice (table A + 0xc0, +0x5f0).
+    // Sample (ix, iy) ONCE here and reuse for both bloom jitter and final output dither.
+    uint frmWord = table_word(tabA, 192u);
+    ByteAddressBuffer frmBuf = ResourceDescriptorHeap[min(frmWord, NULL_VIEW_SLOT)];
+    const uint noiseLayer = frmBuf.Load(1520u + raw_shift(frmWord)) & 31u;
+    Texture2DArray<float4> noiseTex = ResourceDescriptorHeap[view_slot(tabA, 672u)];
+    const uint ix = uint(inp.svPos.x) & 63u;
+    const uint iy = uint(inp.svPos.y) & 63u;
+    const float noiseA = mad(noiseTex.Load(int4(ix, iy, noiseLayer, 0)).x, 2.0f, -1.0f);
 
-        float _1832_f;
-        float _2108_f;
-        if (_738)
+    // Tonemapping path: 3D-LUT filmic pipeline vs legacy analytic curve.
+    [branch]
+    if (useTonemap3D)
+    {
+        // Local exposure bilateral grid (row 0x3c0).
+        float localExp = 1.0f;
+        float4 r3c0 = CB4(960);
+        [branch]
+        if (asuint(r3c0.x) != 0u)
         {
-            float4 r400 = CB4(1024);
-            // Denominator is bounded >= 1e-6f -> reciprocal is strictly finite (<= 1e6f), no 0*Inf possible.
-            float _110 = 1.0f / max(9.9999999747524270787835121154785e-07f, _1590);
-            float _1667_f = log2(r400.x * _110);
-            float _122 = 1.0f / max(9.9999999747524270787835121154785e-07f, _1412);
-            float _1987 = log2(r400.x * _122);
+            float4 t40 = lutParamTex.Load(int3(4, 0, 0));
+            const float EPS8 = 9.9999999392252902907785028219223e-09f;
+            float logExp  = log2(inp.tc0.z);
+            float logLuma = log2(EPS8 + luma);
+            float logMin  = log2(EPS8 + t40.y);
+            float logMax  = log2(EPS8 + t40.z);
+            float logSum  = logExp + logLuma;
+            float gridZ   = mad(0.96875f * (logLuma - logMin), rcp(max(EPS8, logMax - logMin)), 0.015625f);
 
-            if (asuint(r400.w) == 0u)
+            Texture3D<float4> gridTex = ResourceDescriptorHeap[view_slot(tabB, 1184u)];
+            float2 grid = gridTex.Sample(s1, float3(uv, gridZ)).xy;
+            Texture2D<float4> avgTex  = ResourceDescriptorHeap[view_slot(tabB, 928u)];
+            float avgLog = avgTex.Sample(s1, uv).x;
+
+            float bilat = (grid.y < 0.001000000047497451305389404296875f) ? avgLog : (grid.x * rcp(grid.y));
+            float baseLog = mad(CB1(976), avgLog - bilat, bilat + logExp);
+            float t1 = 2.4739310741424560546875f + baseLog;
+            localExp = exp2(mad((t1 > 0.0f) ? r3c0.z : r3c0.y, t1,
+                                mad(r3c0.w, logSum - baseLog, -2.4739310741424560546875f - logSum)));
+        }
+
+        // Bloom composite with blue-noise UV jitter.
+        float2 r040 = CB2(64);
+        float3 r520 = CB3(1312);
+
+        uint cb520Base;
+        ByteAddressBuffer cb520 = open_cbv(tabB, 1312u, cb520Base);
+        float2 jitterScale = asfloat(cb520.Load2(min(cb520Base + 64u, RAW_MAX_OFFSET)));
+        float noiseB = mad(noiseTex.Load(int4(iy, ix, noiseLayer, 0)).x, 2.0f, -1.0f);
+        float2 bloomUV = mad(jitterScale * r040.y, float2(noiseA, noiseB), uv);
+
+        Texture2D<float4> bloomTex = ResourceDescriptorHeap[view_slot(tabB, 1248u)];
+        float3 bloomRGB = bloomTex.Sample(s2, bloomUV).rgb;
+
+        color = mad(r040.x, expScale * bloomRGB, localExp * color);
+        color = max(color * inp.tc0.z, 0.0f);
+
+        // Optional pivot power curve (r520.y != 0).
+        [branch]
+        if (asuint(r520.y) != 0u)
+        {
+            float p = r510.w;
+            [branch]
+            if (p == 0.0f)
             {
-                Texture1D<float4> tex_1c0 = heap_tex1d(table_slot(_499, 448u));
-                float4 _1695 = CB4(1008);
-                float inv_span = 1.0f / (_1695.y - _1695.x);
-
-                float _114 = med3_fast(_1667_f, _1695.x, _1695.y) - _1695.x;
-                float u1 = ((_114 == 0.0f) || (inv_span == 0.0f)) ? 0.0f : (_114 * inv_span);
-                float _126 = med3_fast(_1987, _1695.x, _1695.y) - _1695.x;
-                float u2 = ((_126 == 0.0f) || (inv_span == 0.0f)) ? 0.0f : (_126 * inv_span);
-
-                float s1_lut = tex_1c0.SampleLevel(_13, u1, 0.0f).x;
-                float s2_lut = tex_1c0.SampleLevel(_13, u2, 0.0f).x;
-                _1832_f = mad(r400.y, med3_fast(s1_lut, _1695.z, _1695.w), _1667_f);
-                _2108_f = mad(r400.y, med3_fast(s2_lut, _1695.z, _1695.w), _1987);
+                color = r520.xxx;
             }
             else
             {
-                float off = r400.y * r400.z;
-                _1832_f = off + _1667_f;
-                _2108_f = off + _1987;
+                color = r520.x * exp2(p * log2(color * rcp(r520.x)));
             }
         }
-        else
-        {
-            float4 r380 = CB4(896);
-            float r390 = CB1_X(912);
-            float _1631 = log2(r380.w + _1590);
-            float _108 = r380.z + mad(r390, _1590, -10.0f);
-            _1832_f = mad(r380.y, 0.693147182464599609375f * _1631, _108);
 
-            float _1951 = log2(r380.w + _1412);
-            float _121 = r380.z + mad(r390, _1412, -10.0f);
-            _2108_f = mad(r380.y, 0.693147182464599609375f * _1951, _121);
-        }
-
-        float _1886 = med3_fast(_1832_f, _1860.x, _1860.y);
-        float _117 = _1860.z + mad(_1860.w * abs(_1886), sign_exact(_1886), _1886);
-        float _1912 = mad(_1459, med3_fast(_117, _1860.x, _1860.y) - tex_1, tex_1);
-
-        float _2119 = med3_fast(_2108_f, _1860.x, _1860.y);
-        float _129 = _1860.z + mad(_1860.w * abs(_2119), sign_exact(_2119), _2119);
-        _2153_f = exp2(mad(_1504, med3_fast(_129, _1860.x, _1860.y) - _1912, _1912));
-    }
-
-    // Apply vignette tint (row 0x260)
-    float3 c_2335 = c_1400;
-    if (asuint(_2185) != 0u)
-    {
-        c_2335 = mad(mad(_2181.xyz, c_1400, -c_1400), _1336_f, c_1400);
-    }
-
-    // Load primary blue-noise sample (x, y, layer) ONCE (saves 1 TEX load; only 1 scalar bn_xy kept live!).
-    uint _2561 = _9.Load(((_515 + 192u) >> 5u) << 2u);
-    uint _2673 = heap_bab(min(_2561, NULL_SLOT)).Load(1520u + _10.Load(min(_2561, 2097151u) << 2u)) & 31u;
-    uint _2680 = table_slot(_515, 672u);
-    uint bx = 63u & uint(frag_xy.x);
-    uint by = 63u & uint(frag_xy.y);
-    float bn_xy = mad(heap_tex2darr(_2680).Load(int4(bx, by, _2673, 0)).x, 2.0f, -1.0f);
-
-    bool _565 = cb0_rows[s0 + 81u].y != 0u;
-    float3 c_3412;
-    if (_565)
-    {
-        // Issue Bloom UV + fetch FIRST so Bloom (B+0x4e0) overlaps with Bilateral Grid 3D (_2532) + Local Luma (_2537)!
-        float2 _2604 = CB4(64).xy;
-        float2 bloom_uv = uv;
-        if (_2604.y != 0.0f)
-        {
-            // Direct Root CBV `cb130, space1` (Table B +0x520, row s2 + 4 = byte 64)
-            float2 _2670 = asfloat(cb2_rows[s2 + 4u].xy);
-            float bn_yx = mad(heap_tex2darr(_2680).Load(int4(by, bx, _2673, 0)).x, 2.0f, -1.0f);
-            bloom_uv = mad(_2670 * _2604.y, float2(bn_xy, bn_yx), uv);
-        }
-        float3 _2707 = heap_tex2d(table_slot(_499, 1248u)).Sample(_14, bloom_uv).xyz;
-
-        // Local exposure / bilateral grid (overlaps in flight with bloom!)
-        float _2635 = 1.0f;
-        float4 _2503 = CB4(960);
-        if (asuint(_2503.x) != 0u)
-        {
-            float3 _2475 = heap_tex2d(_776).Load(int3(4, 0, 0)).xyz;
-            float _2515 = log2(tex_z);
-            float _2516 = log2(9.9999999392252902907785028219223e-09f + _1412);
-            float _2517 = log2(9.9999999392252902907785028219223e-09f + _2475.y);
-            float _162 = log2(9.9999999392252902907785028219223e-09f + _2475.z) - _2517;
-            float _163 = _2516 - _2517;
-            float _164 = _2515 + _2516;
-            float _166 = 1.0f / max(9.9999999392252902907785028219223e-09f, _162);
-            // Keep .Sample(_13, ...) matching console `image_sample` & v3.12!
-            float2 _2532 = heap_tex3d(table_slot(_499, 1184u)).Sample(_13, float3(uv, mad(0.96875f * _163, _166, 0.015625f))).xy;
-            float _2538 = heap_tex2d(table_slot(_499, 928u)).Sample(_13, uv).x;
-            float _167 = 1.0f / _2532.y;
-            // In the `false` branch `_2532.y >= 0.001f`, so `_167 <= 1000.0f` is strictly finite.
-            float _2547 = (0.001000000047497451305389404296875f > _2532.y) ? _2538 : (_2532.x * _167);
-            float _2548 = mad(CB1_X(976), _2538 - _2547, _2547 + _2515);
-            float _172 = 2.4739310741424560546875f + _2548;
-            _2635 = exp2(mad((0.0f < _172) ? _2503.z : _2503.y, _172, mad(_2503.w, _164 - _2548, -2.4739310741424560546875f - _164)));
-        }
-
-        float3 c_hdr = mad(_2604.x, _1392 * _2707, _2635 * c_2335) * tex_z;
-        float3 c_2820 = float3(max_zero(c_hdr.x), max_zero(c_hdr.y), max_zero(c_hdr.z));
-
-        float3 r520 = CB4(1312).xyz;
-        if (asuint(r520.y) != 0u)
-        {
-            float _2774 = CB1_W(1308);
-            float _2780 = r520.x;
-            float _185 = 1.0f / _2780;
-            bool _2782 = _185 == 0.0f;
-            float3 l_rgb = float3(
-                log2(((c_2820.x == 0.0f) || _2782) ? 0.0f : (c_2820.x * _185)),
-                log2(((c_2820.y == 0.0f) || _2782) ? 0.0f : (c_2820.y * _185)),
-                log2(((c_2820.z == 0.0f) || _2782) ? 0.0f : (c_2820.z * _185))
-            );
-            bool _2794 = _2774 == 0.0f;
-            c_2820 = _2780 * float3(
-                exp2((_2794 || (l_rgb.x == 0.0f)) ? 0.0f : (_2774 * l_rgb.x)),
-                exp2((_2794 || (l_rgb.y == 0.0f)) ? 0.0f : (_2774 * l_rgb.y)),
-                exp2((_2794 || (l_rgb.z == 0.0f)) ? 0.0f : (_2774 * l_rgb.z))
-            );
-        }
-
-        // Flattened 1D LUT spline with local handle reuse
-        float3 r500 = CB4(1280).xyz;
-        float3 c_3087 = c_2820;
+        // Optional per-channel 1D pre-tonemap LUT (row 0x500).
+        float3 r500 = CB3(1280);
+        [branch]
         if (asuint(r500.x) != 0u)
         {
-            float4 _2854 = CB4(1328);
-            float2 r540 = CB4(1344).xy;
-            Texture1D<float4> tex_2c0 = heap_tex1d(table_slot(_499, 704u));
-            c_3087.x = eval_lut1d_spline(c_2820.x, _2854, r540, r500.y, r500.z, tex_2c0);
-            c_3087.y = eval_lut1d_spline(c_2820.y, _2854, r540, r500.y, r500.z, tex_2c0);
-            c_3087.z = eval_lut1d_spline(c_2820.z, _2854, r540, r500.y, r500.z, tex_2c0);
+            float4 r530 = CB4(1328);
+            float2 r540 = CB2(1344);
+            Texture1D<float4> lut1d = ResourceDescriptorHeap[view_slot(tabB, 704u)];
+            color.r = eval_lut1d(color.r, r530, r540, r500.yz, lut1d);
+            color.g = eval_lut1d(color.g, r530, r540, r500.yz, lut1d);
+            color.b = eval_lut1d(color.b, r530, r540, r500.yz, lut1d);
         }
 
-        // 3D LUT #1 (B +0x240)
-        float3 lut1_uv = mad(0.069264076650142669677734375f, log2(c_3087 + 0.00310505204834043979644775390625f), 0.5922052860260009765625f);
-        float3 c_3132 = heap_tex3d(table_slot(_499, 576u)).SampleLevel(_13, lut1_uv, 0.0f).xyz;
+        // Primary 3D color-grading LUT (table B + 0x240).
+        float3 lutInput = select(isfinite(color), color, 0.0f);
+        precise float3 lutLogInput = lutInput + 0.00310505204834043979644775390625f;
+        float3 lutCoord1 = mad(0.069264076650142669677734375f,
+                               safe_log2(lutLogInput),
+                               0.5922052860260009765625f);
+        Texture3D<float4> lut3d1 = ResourceDescriptorHeap[view_slot(tabB, 576u)];
+        color = lut3d1.SampleLevel(s1, lutCoord1, 0.0f).rgb;
 
-        // Optional depth-blended 3D LUTs #2/#3 (B +0x60 — warp-uniform params hoisted after gradient .Sample!)
-        uint _3100 = _9.Load(((_499 + 96u) >> 5u) << 2u);
-        uint _3207 = _10.Load(min(_3100, 2097151u) << 2u);
-        ByteAddressBuffer bab_3101 = heap_bab(min(_3100, NULL_SLOT));
-        float3 c_3358 = c_3132;
-        if (int(bab_3101.Load(_3207)) >= 1)
+        // Optional depth-graded secondary & tertiary 3D LUTs (table B + 0x60).
+        uint toneWord = table_word(tabB, 96u);
+        uint toneShift = raw_shift(toneWord);
+        ByteAddressBuffer toneBuf = ResourceDescriptorHeap[min(toneWord, NULL_VIEW_SLOT)];
+        [branch]
+        if (int(toneBuf.Load(toneShift)) >= 1)
         {
-            float3 _3189 = heap_tex3d(table_slot(_499, 768u)).SampleLevel(_13, mad(0.96969699859619140625f, c_3132, 0.01515151560306549072265625f), 0.0f).xyz;
-            // Issue _3316 2D mask fetch right alongside _3189 3D LUT!
-            float3 _3316 = heap_tex2d(table_slot(_499, 1120u)).Sample(_13, uv).xyz;
-            float4 b_a = WaveReadLaneFirst(asfloat(bab_3101.Load4(16u + _3207)));
-            float b_32 = WaveReadLaneFirst(asfloat(bab_3101.Load(32u + _3207)));
-            float _3304 = saturate(((b_a.z > _748) ? saturate((_748 - b_a.x) * b_a.y) : saturate(mad(-b_a.w, _748 - b_a.z, 1.0f))) + b_32);
-            float3 c_3312 = mad(_3189 - c_3132, _3304, c_3132);
+            // Linear depth is exclusively used inside this branch.
+            float2 depthProj = CB2(8);
+            Texture2D<float4> depthTex = ResourceDescriptorHeap[view_slot(tabB, 1024u)];
+            float rawDepth = depthTex.SampleLevel(s0, uv, 0.0f).x;
+            float linDepth = depthProj.x * rcp((depthProj.y + 1.0f) - rawDepth);
 
-            float3 _3331 = heap_tex3d(table_slot(_499, 192u)).SampleLevel(_13, mad(0.96969699859619140625f, c_3312, 0.01515151560306549072265625f), 0.0f).xyz;
-            float3 b_b = WaveReadLaneFirst(asfloat(bab_3101.Load3(36u + _3207)));
-            float2 b_c = WaveReadLaneFirst(asfloat(bab_3101.Load2(48u + _3207)));
-            float _3337 = saturate(((b_b.z > _748) ? saturate((_748 - b_b.x) * b_b.y) : saturate(mad(-b_c.x, _748 - b_b.z, 1.0f))) + b_c.y);
-            float _3341 = mad(0.072200000286102294921875f, _3316.z, mad(0.2125999927520751953125f, _3316.x, 0.715200006961822509765625f * _3316.y));
-            c_3358 = mad(_3331 - c_3312, _3337 * _3341, c_3312);
+            Texture3D<float4> lut3d2 = ResourceDescriptorHeap[view_slot(tabB, 768u)];
+            float3 lut2 = lut3d2.SampleLevel(s1, mad(0.96969699859619140625f, color, 0.01515151560306549072265625f), 0.0f).rgb;
+
+            float4 toneFirst  = asfloat(toneBuf.Load4(16u + toneShift));
+            float4 toneSecond = asfloat(toneBuf.Load4(32u + toneShift));
+            float2 toneTail   = asfloat(toneBuf.Load2(48u + toneShift));
+
+            float w1 = saturate(((linDepth < toneFirst.z)
+                                 ? saturate((linDepth - toneFirst.x) * toneFirst.y)
+                                 : saturate(mad(-toneFirst.w, linDepth - toneFirst.z, 1.0f)))
+                                + toneSecond.x);
+            color = mad(lut2 - color, w1, color);
+
+            Texture2D<float4> maskTex = ResourceDescriptorHeap[view_slot(tabB, 1120u)];
+            float3 maskRGB = maskTex.Sample(s1, uv).rgb;
+            Texture3D<float4> lut3d3 = ResourceDescriptorHeap[view_slot(tabB, 192u)];
+            float3 lut3 = lut3d3.SampleLevel(s1, mad(0.96969699859619140625f, color, 0.01515151560306549072265625f), 0.0f).rgb;
+
+            float w2 = saturate(((linDepth < toneSecond.w)
+                                 ? saturate((linDepth - toneSecond.y) * toneSecond.z)
+                                 : saturate(mad(-toneTail.x, linDepth - toneSecond.w, 1.0f)))
+                                + toneTail.y);
+            float maskLuma = mad(0.072200000286102294921875f, maskRGB.b,
+                                 mad(0.2125999927520751953125f, maskRGB.r,
+                                     0.715200006961822509765625f * maskRGB.g));
+            color = mad((lut3 - color) * w2, maskLuma, color);
         }
 
-        // Final 3D ODT LUT (B +0x3e0)
-        float _231 = 1.0f / r520.z;
-        float _235 = r520.z - 1.0f;
-        bool _3372 = _231 == 0.0f;
-        float _3374 = ((_235 == 0.0f) || _3372) ? 0.0f : (_235 * _231);
-        float _3376 = _3372 ? 0.0f : (0.5f * _231);
-        float3 odt_in = 14.0f * (c_3358 - 0.4183773100376129150390625f);
-        float3 odt_uv = mad(_3374, mad(0.071428574621677398681640625f, log2(mad(0.180000007152557373046875f, exp2(odt_in), 1.0000000116860974230803549289703e-07f)), 0.59508669376373291015625f), _3376);
-        c_3412 = heap_tex3d(table_slot(_499, 992u)).SampleLevel(_13, odt_uv, 0.0f).xyz;
+        // Final display 3D LUT (table B + 0x3e0).
+        float invDim   = rcp(r520.z);
+        float lutScale = (r520.z - 1.0f) * invDim;
+        float lutBias  = 0.5f * invDim;
+        float3 lutCoordF = mad(lutScale,
+                               mad(0.071428574621677398681640625f,
+                                   log2(mad(0.180000007152557373046875f,
+                                            exp2(14.0f * (color - 0.4183773100376129150390625f)),
+                                            1.0000000116860974230803549289703e-07f)),
+                                   0.59508669376373291015625f),
+                               lutBias);
+        Texture3D<float4> lut3dF = ResourceDescriptorHeap[view_slot(tabB, 992u)];
+        color = lut3dF.SampleLevel(s1, lutCoordF, 0.0f).rgb;
     }
     else
     {
-        uint _2345 = table_slot(_499, 32u);
-        Buffer<float4> buf_2345 = heap_buf(_2345);
-        float3 _2349 = WaveReadLaneFirst(buf_2345.Load(0u).xyz);
-        float4 _2371 = WaveReadLaneFirst(buf_2345.Load(1u));
-        float3 s = c_2335 * _2153_f;
-        float3 m = float3(max_zero(s.x), max_zero(s.y), max_zero(s.z));
-        float3 inv_d = 1.0f / mad(mad(m, _2349.x, _2349.y), m, _2371.z);
-        float3 num = mad(mad(mad(m, _2349.x, _2371.x), m, _2371.y), inv_d, -_2371.w);
-        c_3412 = saturate(num * _2349.z);
-    }
-
-    // --- Second vignette / screen fade (row 0x220) ---
-    float4 _3442 = CB4(544);
-    float3 c_3690 = c_3412;
-    if (asuint(_3442.w) != 0u)
-    {
-        float4 _3482 = CB4(528);
-        float4 _3502 = CB4(560);
-        float4 _3519 = CB4(576);
-        float _238 = uv.x - _3482.x;
-        float _239 = uv.y - _3482.y;
-        float _3547 = _3482.w * mad(_3502.w, _239, _3502.z * _238);
-        float _3551 = _3482.z * mad(_3502.y, _239, _3502.x * _238);
-        float _3553 = mad(_3551, _3551, mad(_3547, _3547, -_3519.x));
-        float _3561 = heap_tex1d(table_slot(_499, 160u)).Sample(_13, saturate(_3553 * _3519.w)).w;
-        float _3567 = _3442.w * _3561;
-        bool _3563 = _3519.z > 1.0f;
-        float3 c_in = c_3412;
-        if (_3563)
+        // Legacy auto-exposure computation (sunk here since autoExp is only used in !useTonemap3D).
+        bool useAutoExpLut = (cb.Load(min(cbBase + 1040u, RAW_MAX_OFFSET)) != 0u);
+        float2 expWeights;
+        [branch]
+        if (useAutoExpLut)
         {
-            float3 inv_s = 1.0f / (_3519.z + c_3412);
-            c_in = float3(
-                ((c_3412.x == 0.0f) || (inv_s.x == 0.0f)) ? 0.0f : (c_3412.x * inv_s.x),
-                ((c_3412.y == 0.0f) || (inv_s.y == 0.0f)) ? 0.0f : (c_3412.y * inv_s.y),
-                ((c_3412.z == 0.0f) || (inv_s.z == 0.0f)) ? 0.0f : (c_3412.z * inv_s.z)
-            );
-        }
-        float3 target_c = _3563 ? clamp(_3442.xyz, 0.0f, 0.5f) : _3442.xyz;
-        float3 c_bl = mad(target_c - c_in, _3567, c_in);
-        if (_3563)
-        {
-            float3 num = _3519.z * c_bl;
-            // Denominator is bounded >= 1e-6f -> reciprocal is strictly finite (<= 1e6f).
-            float3 inv_1 = 1.0f / max(9.9999999747524270787835121154785e-07f, 1.0f - c_bl);
-            c_3690 = num * inv_1;
+            Buffer<float4> b0 = ResourceDescriptorHeap[view_slot(tabB, 0u)];
+            expWeights = b0.Load(0u).xy;
         }
         else
         {
-            c_3690 = c_bl;
+            expWeights = CB2(1000); // row 0x3e0 .zw
+        }
+        expWeights = saturate(expWeights);
+
+        float autoExp = inp.tc0.z;
+        [branch]
+        if ((asuint(expWeights.x) | asuint(expWeights.y)) != 0u)
+        {
+            Texture2D<float4> avgTex = ResourceDescriptorHeap[view_slot(tabB, 256u)];
+            float3 avgRGB = avgTex.Sample(s1, uv).rgb * expScale;
+            float avgLuma = mad(0.07209999859333038330078125f, avgRGB.b,
+                                mad(0.2125000059604644775390625f, avgRGB.r,
+                                    0.7153999805450439453125f * avgRGB.g));
+            float2 r430yz = CB2(1076);
+            avgLuma = med3(avgLuma, r430yz.x, r430yz.y);
+
+            float logAvg;
+            float logPix;
+            [branch]
+            if (useAutoExpLut)
+            {
+                float4 r400 = CB4(1024);
+                float logA = log2(r400.x * rcp(max(9.9999999747524270787835121154785e-07f, avgLuma)));
+                float logP = log2(r400.x * rcp(max(9.9999999747524270787835121154785e-07f, luma)));
+                [branch]
+                if (asuint(r400.w) == 0u)
+                {
+                    float4 r3f0 = CB4(1008);
+                    float invRange = rcp(r3f0.y - r3f0.x);
+                    Texture1D<float4> lut1c0 = ResourceDescriptorHeap[view_slot(tabB, 448u)];
+                    float lutA = med3(lut1c0.SampleLevel(s1, (med3(logA, r3f0.x, r3f0.y) - r3f0.x) * invRange, 0.0f).x, r3f0.z, r3f0.w);
+                    float lutP = med3(lut1c0.SampleLevel(s1, (med3(logP, r3f0.x, r3f0.y) - r3f0.x) * invRange, 0.0f).x, r3f0.z, r3f0.w);
+                    logAvg = mad(r400.y, lutA, logA);
+                    logPix = mad(r400.y, lutP, logP);
+                }
+                else
+                {
+                    logAvg = mad(r400.y, r400.z, logA);
+                    logPix = mad(r400.y, r400.z, logP);
+                }
+            }
+            else
+            {
+                float4 r380 = CB4(896);
+                float  r390 = CB1(912);
+                logAvg = mad(r380.y, 0.693147182464599609375f * log2(r380.w + avgLuma), r380.z + mad(r390, avgLuma, -10.0f));
+                logPix = mad(r380.y, 0.693147182464599609375f * log2(r380.w + luma),    r380.z + mad(r390, luma,    -10.0f));
+            }
+
+            float4 r420 = CB4(1056);
+            float lo = min(r420.x, r420.y);
+            float hi = max(r420.x, r420.y);
+            float cA = clamp(logAvg, lo, hi);
+            cA = clamp(r420.z + mad(r420.w, cA, cA), lo, hi);
+            float e1 = mad(expWeights.x, cA - inp.tc1, inp.tc1);
+            float cP = clamp(logPix, lo, hi);
+            cP = clamp(r420.z + mad(r420.w, cP, cP), lo, hi);
+            autoExp = exp2(mad(expWeights.y, cP - e1, e1));
+        }
+
+        // Legacy rational filmic curve (table B + 0x20).
+        Buffer<float4> filmBuf = ResourceDescriptorHeap[view_slot(tabB, 32u)];
+        float3 b0 = filmBuf.Load(0u).xyz;
+        float4 b1 = filmBuf.Load(1u);
+        float3 c = max(color * autoExp, 0.0f);
+        float3 num = mad(mad(c, b0.x, b1.x), c, b1.y);
+        float3 den = mad(mad(c, b0.x, b0.y), c, b1.z);
+        color = saturate(mad(num, rcp(den), -b1.w) * b0.z);
+    }
+
+    // Secondary vignette / color overlay (row 0x220).
+    const float4 r220 = CB4(544);
+    [branch]
+    if (asuint(r220.w) != 0u)
+    {
+        float4 r210 = CB4(528);
+        float4 r230 = CB4(560);
+        float4 r240 = CB4(576);
+        float2 d = uv - r210.xy;
+        float vx = r210.z * mad(r230.y, d.y, r230.x * d.x);
+        float vy = r210.w * mad(r230.w, d.y, r230.z * d.x);
+        float rad = saturate(mad(vx, vx, mad(vy, vy, -r240.x)) * r240.w);
+
+        Texture1D<float4> vigTex = ResourceDescriptorHeap[view_slot(tabB, 160u)];
+        float vigW = r220.w * vigTex.Sample(s1, rad).w;
+
+        [branch]
+        if (r240.z > 1.0f)
+        {
+            float3 c = color * rcp(r240.z + color);
+            c = mad(clamp(r220.xyz, 0.0f, 0.5f) - c, vigW, c);
+            color = (r240.z * c) * rcp(max(9.9999999747524270787835121154785e-07f, 1.0f - c));
+        }
+        else
+        {
+            color = mad(r220.xyz - color, vigW, color);
         }
     }
 
-    // Direct Root CBV `cb129, space1` (Table B +0x500): row s1+2 .w = _3720, row s1+3 .xyz = _3733
-    float3 c_3781 = c_3690;
-    if (!_565)
+    // Output transfer CBV (table B + 0x500): optional sRGB encode when !useTonemap3D, plus SDR clamp flag at +0x0c.
+    uint cb500Base;
+    ByteAddressBuffer cb500 = open_cbv(tabB, 1280u, cb500Base);
+    [branch]
+    if (!useTonemap3D)
     {
-        float _3720 = asfloat(cb1_rows[s1 + 2u].w);
-        float3 _3733 = asfloat(cb1_rows[s1 + 3u].xyz);
-        float3 lg = log2(c_3690);
-        bool _3749 = _3733.x == 0.0f;
-        c_3781 = float3(
-            (0.003130800090730190277099609375f > c_3690.x) ? (_3720 * c_3690.x) : mad(exp2((_3749 || (lg.x == 0.0f)) ? 0.0f : (_3733.x * lg.x)), _3733.y, -_3733.z),
-            (0.003130800090730190277099609375f > c_3690.y) ? (_3720 * c_3690.y) : mad(exp2((_3749 || (lg.y == 0.0f)) ? 0.0f : (_3733.x * lg.y)), _3733.y, -_3733.z),
-            (0.003130800090730190277099609375f > c_3690.z) ? (_3720 * c_3690.z) : mad(exp2((_3749 || (lg.z == 0.0f)) ? 0.0f : (_3733.x * lg.z)), _3733.y, -_3733.z)
-        );
+        // Bytes +44..+59: .x = linSlope (0x2c), .y = gammaExp (0x30), .z = gammaScale (0x34), .w = gammaBias (0x38).
+        float4 srgb = asfloat(cb500.Load4(min(cb500Base + 44u, RAW_MAX_OFFSET)));
+        float3 linPart = srgb.x * color;
+        float3 powPart = mad(exp2(srgb.y * log2(color)), srgb.z, -srgb.w);
+        color = select(color < 0.003130800090730190277099609375f, linPart, powPart);
     }
 
-    // Night-vision / scotopic desaturation tint
-    float4 _3816 = CB4(1104);
-    float4 _3852 = CB4(1152);
-    float _3859 = mad(0.1606999933719635009765625f, c_3781.z, mad(0.324400007724761962890625f, c_3781.y, 0.514900028705596923828125f * c_3781.x));
-    float _3861 = mad(0.06419999897480010986328125f, c_3781.z, mad(0.67040002346038818359375f, c_3781.y, 0.265399992465972900390625f * c_3781.x));
-    float _3863 = mad(0.85039997100830078125f, c_3781.z, mad(0.1247999966144561767578125f, c_3781.y, 0.02480000071227550506591796875f * c_3781.x));
-    float _3875 = max_zero(_3861);
-    float _3884 = mad(mad(max_zero(_3863) + _3875, 1.0f / max(0.00999999977648258209228515625f, _3859), 1.0f), 1.33000004291534423828125f, -1.67999994754791259765625f);
-    float _3892 = _3816.w * (_3884 * _3875);
-    float3 c_3896 = mad(mad(_3892, _3816.xyz, -c_3781), _3881, c_3781);
-
-    // Optional overlay / lens distortion texture (B +0x420)
-    float3 c_3972 = c_3896;
-    if (asuint(_3852.w) != 0u)
+    // Scotopic / low-light desaturation tint (rows 0x450, 0x460).
+    const float2 r460 = CB2(1120);
+    const float scotW = saturate(mad(lumaTerm, r460.x, r460.y));
+    [branch]
+    if (scotW > 0.0f)
     {
-        float4 _3932 = CB4(1168);
-        float _294 = 1.0f / mad(_3932.y - _3932.x, uv.x, _3932.x);
-        float _297 = 1.0f / mad(_3932.z - _3932.w, uv.y, _3932.w);
-        float2 ov_uv = float2(
-            mad(_3852.z * (uv.x - 0.5f), _297, 0.5f - _3852.x),
-            mad(_3852.z * (uv.y - 0.5f), _294, 0.5f - _3852.y)
-        );
-        float3 _3962 = heap_tex2d(table_slot(_499, 1056u)).Sample(_13, ov_uv).xyz;
-        c_3972 = mad(_3852.w, _3962 - c_3896, c_3896);
+        const float4 r450 = CB4(1104);
+        float lmsX = mad(0.1606999933719635009765625f, color.b,
+                         mad(0.324400007724761962890625f, color.g, 0.514900028705596923828125f * color.r));
+        float lmsY = max(mad(0.06419999897480010986328125f, color.b,
+                             mad(0.67040002346038818359375f, color.g, 0.265399992465972900390625f * color.r)), 0.0f);
+        float lmsZ = max(mad(0.85039997100830078125f, color.b,
+                             mad(0.1247999966144561767578125f, color.g, 0.02480000071227550506591796875f * color.r)), 0.0f);
+        float scotS = r450.w * (mad(mad(lmsZ + lmsY, rcp(max(0.00999999977648258209228515625f, lmsX)), 1.0f),
+                                    1.33000004291534423828125f, -1.67999994754791259765625f) * lmsY);
+        color = mad(mad(scotS, r450.xyz, -color), scotW, color);
     }
 
-    // Final luma (alpha) + blue-noise dither (reuses bn_xy!; cb129 row s1 .w = byte 12)
-    float3 _4053 = CB4(384).xyz;
-    float _4074 = mad(0.07209999859333038330078125f, c_3972.z, mad(0.2125000059604644775390625f, c_3972.x, 0.7153999805450439453125f * c_3972.y));
-    bool _4076 = cb1_rows[s1].w == 0u;
-    float _4097 = _4076 ? bn_xy : ((1.0f - sqrt(1.0f - abs(bn_xy))) * sign_exact(bn_xy));
-    float3 c_out = mad(_4053, _4097, c_3972);
+    // Optional lens / overlay texture blend (row 0x480 / 0x490, table B + 0x420).
+    const float4 r480 = CB4(1152);
+    [branch]
+    if (asuint(r480.w) != 0u)
+    {
+        float4 r490 = CB4(1168);
+        float2 dUV = uv - 0.5f;
+        float invY = rcp(mad(r490.y - r490.x, uv.x, r490.x));
+        float invX = rcp(mad(r490.z - r490.w, uv.y, r490.w));
+        float2 ovUV = float2(mad(r480.z * dUV.x, invX, 0.5f - r480.x),
+                             mad(r480.z * dUV.y, invY, 0.5f - r480.y));
+        Texture2D<float4> ovTex = ResourceDescriptorHeap[view_slot(tabB, 1056u)];
+        float3 ovRGB = ovTex.Sample(s1, ovUV).rgb;
+        color = mad(r480.w, ovRGB - color, color);
+    }
 
-    SPIRV_Cross_Output stage_output;
-    if (_4076)
-        stage_output.SV_Target = saturate(float4(c_out, _4074));
+    // Output luminance, blue-noise dither (reusing noiseA), and SDR saturate.
+    const float3 r180 = CB3(384);
+    const float outLuma = mad(0.07209999859333038330078125f, color.b,
+                              mad(0.2125000059604644775390625f, color.r,
+                                  0.7153999805450439453125f * color.g));
+    const bool isSDR = (cb500.Load(min(cb500Base + 12u, RAW_MAX_OFFSET)) == 0u);
+
+    [branch]
+    if (isSDR)
+    {
+        return float4(saturate(mad(r180, noiseA, color)), saturate(outLuma));
+    }
     else
-        stage_output.SV_Target = float4(c_out, _4074);
-    return stage_output;
+    {
+        float triNoise = (1.0f - sqrt(1.0f - abs(noiseA))) * sign(noiseA);
+        return float4(mad(r180, triNoise, color), outLuma);
+    }
 }

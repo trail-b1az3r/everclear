@@ -8,6 +8,14 @@
 //! not. Its memory grows with what is recorded and is reused, not given
 //! back, at its reset.
 //!
+//! Under Wine, vkd3d-proton retains command buffers across resets. RADV
+//! can keep each buffer's peak allocation in VRAM. Over a long session,
+//! heavy lists eventually grow every allocator in the pool. Release an
+//! idle allocator after [`RETIRE_AFTER_WINE`] resets to return that memory,
+//! at most once per frame. Native Windows keeps allocators indefinitely.
+//! `LARP_ALLOCATOR_RESETS` overrides either default, with zero disabling
+//! retirement.
+//!
 //! So an allocator is taken by a thread for the frame (`crate::queue`'s
 //! presents) it is taken in, and every list that thread opens in that frame
 //! records from it while no other list is recording from it (a second list
@@ -21,21 +29,33 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// The kinds of allocator: direct lists, copy queue lists, and compute queue lists.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
+    D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE,
+];
 
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
+    /// An exclusive native recording. Check busy allocators without
+    /// acquiring their lease-state locks.
+    recording: AtomicBool,
+    /// Its resets since it was made ([`retire_after`]).
+    resets: AtomicU32,
     state: Mutex<State>,
 }
 
@@ -51,8 +71,6 @@ struct State {
     /// Leases out: lists recorded from it since its reset whose recording
     /// is not done with.
     leases: u32,
-    /// One of those lists is recording.
-    recording: bool,
     /// In a thread's allocators for the frame ([`Taken`]): lists may still
     /// be opened on it.
     taken: bool,
@@ -69,9 +87,7 @@ impl Drop for Pooled {
 /// What a list holds of the allocator it was opened on, until its recording
 /// is done with: dropped, it gives the allocator back.
 pub(crate) struct Lease {
-    /// `Some` while the lease is active; taken only by [`Lease::try_reclaim`]
-    /// or [`Drop::drop`].
-    pooled: Option<Arc<Pooled>>,
+    pooled: Arc<Pooled>,
     /// The list is recording (opened and not closed yet).
     recording: AtomicBool,
 }
@@ -79,52 +95,22 @@ pub(crate) struct Lease {
 impl Lease {
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
-        if self.recording.swap(false, Relaxed)
-            && let Some(pooled) = &self.pooled
-        {
-            lock(pooled).recording = false;
+        if self.recording.swap(false, Relaxed) {
+            self.pooled.recording.store(false, Release);
         }
-    }
-
-    /// Releases this lease and, if it was the last reference keeping its
-    /// allocator out of [`FREE`] (`leases == 0 && !taken`) and matches `kind`,
-    /// resets and returns the allocator directly to the caller with
-    /// `state.taken = taken` — bypassing [`FREE`] so concurrent callers cannot
-    /// steal it before it is claimed.
-    fn try_reclaim(mut self, kind: usize, taken: bool) -> Option<Arc<Pooled>> {
-        let pooled = self.pooled.take()?;
-        let mut state = lock(&pooled);
-        if *self.recording.get_mut() {
-            state.recording = false;
-        }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            if pooled.kind == kind {
-                state.taken = taken;
-                drop(state);
-                reset_pooled(&pooled);
-                return Some(pooled);
-            }
-            drop(state);
-            free(pooled);
-        }
-        None
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let Some(pooled) = self.pooled.take() else {
-            return;
-        };
-        let mut state = lock(&pooled);
+        let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
-            state.recording = false;
+            self.pooled.recording.store(false, Release);
         }
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
             drop(state);
-            free(pooled);
+            free(self.pooled.clone());
         }
     }
 }
@@ -134,21 +120,74 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
-fn reset_pooled(pooled: &Pooled) {
+/// About fifteen seconds for an allocator reset every frame at 40 FPS.
+const RETIRE_AFTER_WINE: u32 = 600;
+
+fn retirement_limit(asked: Option<&str>, wine: bool) -> u32 {
+    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { 0 })
+}
+
+/// A zero limit disables retirement.
+fn retire_after() -> u32 {
+    static AFTER: OnceLock<u32> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let asked = std::env::var("LARP_ALLOCATOR_RESETS").ok();
+        let after = retirement_limit(asked.as_deref(), crate::host::on_wine());
+        if after != 0 {
+            tracing::info!(
+                "command allocators: each is released after {after} resets, one a frame at most, so the host driver \
+                 gives back the command buffers it keeps for it (LARP_ALLOCATOR_RESETS; 0 keeps them for good)"
+            );
+        }
+        after
+    })
+}
+
+/// The frame an allocator was last retired in: one a frame at most, so the
+/// release of its command buffers is no hitch.
+static RETIRED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn claim_retirement(last: &AtomicU64, frame: u64) -> bool {
+    // A delayed thread with an older frame must not reopen the current one.
+    last.fetch_update(Relaxed, Relaxed, |prev| (prev == u64::MAX || prev < frame).then_some(frame)).is_ok()
+}
+
+/// Whether `pooled`, with no lease and no thread, is to be released now
+/// rather than reset and kept.
+fn retires(pooled: &Pooled) -> bool {
+    let after = retire_after();
+    if after == 0 {
+        return false;
+    }
+    // Only free() can reach this allocator here. A due allocator that
+    // misses this frame's slot stays due without growing the counter.
+    let resets = pooled.resets.load(Relaxed);
+    if resets < after {
+        pooled.resets.store(resets + 1, Relaxed);
+        return false;
+    }
+    claim_retirement(&RETIRED_AT, crate::queue::presented())
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse,
+/// or lets it go where it is due ([`retires`]).
+/// (Nothing else can reach it: no thread takes it, no list is on it.)
+fn free(pooled: Arc<Pooled>) {
+    if retires(&pooled) {
+        // Every list recorded from it has landed (no lease is out), which is
+        // all D3D12 asks before an allocator's release. The last reference
+        // goes with `pooled` here or with the lease that called.
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
-}
-
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>) {
-    reset_pooled(&pooled);
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
@@ -156,7 +195,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -167,7 +206,27 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::*;
+
+    #[test]
+    fn retirement_defaults_to_wine_and_respects_explicit_limits() {
+        assert_eq!(retirement_limit(None, false), 0);
+        assert_eq!(retirement_limit(None, true), 600);
+        assert_eq!(retirement_limit(Some(" 0 "), true), 0);
+        assert_eq!(retirement_limit(Some("12"), false), 12);
+        assert_eq!(retirement_limit(Some("invalid"), true), 600);
+    }
+
+    #[test]
+    fn retirement_allows_one_release_per_frame_even_with_late_callers() {
+        let last = AtomicU64::new(u64::MAX);
+        assert!(claim_retirement(&last, 0));
+        assert!(!claim_retirement(&last, 0));
+        assert!(claim_retirement(&last, 2));
+        assert!(!claim_retirement(&last, 1));
+        assert!(!claim_retirement(&last, 2));
+        assert!(claim_retirement(&last, 3));
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -210,17 +269,14 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] }) };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
 /// list onto it, or makes one on it): the lease it holds, and what `with`
-/// gave. When this thread needs a fresh allocator and [`FREE`] is empty,
-/// reclaims one finished lease directly from `reusable` (leaving the rest for
-/// the caller to offload to `larp-reaper`).
+/// gave.
 fn open_with<T>(
     kind: usize,
-    reusable: &mut Vec<Lease>,
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
@@ -231,11 +287,11 @@ fn open_with<T>(
                 taken.let_go();
                 taken.frame = frame;
             }
-            let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
+            let found = taken.by_kind[kind].iter().rev().find(|p| claim(p, frame)).cloned();
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let p = take(kind, true, reusable)?;
+                    let p = take(kind, true)?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
                     Ok(p)
@@ -244,23 +300,22 @@ fn open_with<T>(
         })
         .unwrap_or_else(|_| {
             // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false, reusable)?;
+            let p = take(kind, false)?;
             claim(&p, frame);
             Ok(p)
         })?;
-    let lease = Lease { pooled: Some(pooled), recording: AtomicBool::new(true) };
+    let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
-    let made = with(&lease.pooled.as_ref().expect("active lease").allocator)?;
+    let made = with(&lease.pooled.allocator)?;
     Ok((lease, made))
 }
 
 /// Claims `pooled` for a list to record on, if none is recording on it.
 fn claim(pooled: &Pooled, frame: u64) -> bool {
-    let mut state = lock(pooled);
-    if state.recording {
+    if pooled.recording.load(Relaxed) || pooled.recording.swap(true, Acquire) {
         return false;
     }
-    state.recording = true;
+    let mut state = lock(pooled);
     state.leases += 1;
     if state.frame != frame {
         state.frame = frame;
@@ -269,38 +324,13 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     true
 }
 
-/// Takes a reset allocator from `pop_free`, or directly reclaims one from
-/// `reusable` without publishing it to the shared free pool, falling back to
-/// `create` only when neither yields an allocator.
-fn take_or_reclaim<P, L, E>(
-    pop_free: impl FnOnce() -> Option<P>,
-    reusable: &mut Vec<L>,
-    mut try_reclaim: impl FnMut(L) -> Option<P>,
-    create: impl FnOnce() -> Result<P, E>,
-) -> Result<P, E> {
-    if let Some(p) = pop_free() {
-        return Ok(p);
-    }
-    while let Some(lease) = reusable.pop() {
-        if let Some(p) = try_reclaim(lease) {
-            return Ok(p);
-        }
-    }
-    create()
-}
-
-/// A reset allocator of `kind`, kept, directly reclaimed from `reusable`, or
-/// made, taken by a thread (`taken`) or by one list alone.
-fn take(kind: usize, taken: bool, reusable: &mut Vec<Lease>) -> windows::core::Result<Arc<Pooled>> {
-    take_or_reclaim(
-        || {
-            let p = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop()?;
-            lock(&p).taken = taken;
-            Some(p)
-        },
-        reusable,
-        |lease| lease.try_reclaim(kind, taken),
-        || {
+/// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
+/// or by one list alone.
+fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
+    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let pooled = match kept {
+        Some(p) => p,
+        None => {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
@@ -308,11 +338,17 @@ fn take(kind: usize, taken: bool, reusable: &mut Vec<Lease>) -> windows::core::R
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            let pooled = Arc::new(Pooled { allocator, kind, state: Mutex::default() });
-            lock(&pooled).taken = taken;
-            Ok(pooled)
-        },
-    )
+            Arc::new(Pooled {
+                allocator,
+                kind,
+                recording: AtomicBool::new(false),
+                resets: AtomicU32::new(0),
+                state: Mutex::default(),
+            })
+        }
+    };
+    lock(&pooled).taken = taken;
+    Ok(pooled)
 }
 
 /// Opens the closed list `list`, of `kind`, for recording on one of this
@@ -321,21 +357,7 @@ fn take(kind: usize, taken: bool, reusable: &mut Vec<Lease>) -> windows::core::R
 pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
     // SAFETY: a closed list of ours, onto an allocator of its type no other
     // list is recording on.
-    open_with(kind, &mut Vec::new(), |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
-}
-
-/// Like [`open`], but when this thread needs a fresh allocator and [`FREE`] is
-/// empty, directly reclaims one exclusively-idle allocator from `reusable`
-/// without going through [`FREE`]. Any leases left in `reusable` may be
-/// dropped asynchronously on `larp-reaper`.
-pub(crate) fn open_reusing(
-    kind: usize,
-    list: &ID3D12GraphicsCommandList,
-    reusable: &mut Vec<Lease>,
-) -> windows::core::Result<Lease> {
-    // SAFETY: a closed list of ours, onto an allocator of its type no other
-    // list is recording on.
-    open_with(kind, reusable, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+    open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
@@ -343,9 +365,7 @@ pub(crate) fn open_reusing(
 pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
-    open_with(kind, &mut Vec::new(), |allocator| unsafe {
-        device.CreateCommandList(0, KINDS[kind], allocator, None)
-    })
+    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
@@ -360,11 +380,13 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const RETIRED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; and, since the start, allocators
+/// released for their age ([`retires`]).
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -372,15 +394,16 @@ pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }
 
-/// Since the last report (diagnostics): untouched host lists skipped without
-/// submission (`crate::host::HostList::untouched`: no draw, dispatch, copy,
-/// clear, texture state, barrier, or bottom-of-pipe write).
+/// Since the last report (diagnostics): host lists sent that hold no work
+/// by `crate::host::HostList::untouched` (no draw, dispatch, copy, clear,
+/// texture state or bottom-of-pipe write; barriers on no texture and state
+/// alone do not count).
 #[cfg(feature = "diagnostics")]
 static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 
-/// An untouched host list with no work was skipped without submission (diagnostics).
+/// A host list with no work by that measure was sent (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn skipped_untouched() {
+pub(crate) fn sent_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
@@ -391,178 +414,21 @@ pub(crate) fn log(frames: f64) {
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
-        "; host lists skipped as untouched (no work or barriers) {:.1}",
+        "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
         UNTOUCHED.swap(0, Relaxed) as f64 / frames
     );
     #[cfg(not(feature = "diagnostics"))]
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free, {} released for their age since the start; host lists not sent as \
+         they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
+        COUNTS[RETIRED].load(Relaxed),
         skipped as f64 / frames,
     );
-}
-
-#[cfg(test)]
-mod reclaim_tests {
-    use super::{State, take_or_reclaim};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier, Mutex};
-
-    struct MockPooled {
-        resets: AtomicUsize,
-        state: Mutex<State>,
-    }
-
-    impl MockPooled {
-        fn new(leases: u32, taken: bool) -> Arc<Self> {
-            Arc::new(Self {
-                resets: AtomicUsize::new(0),
-                state: Mutex::new(State { leases, recording: false, taken, frame: 0 }),
-            })
-        }
-    }
-
-    struct MockLease {
-        pooled: Option<Arc<MockPooled>>,
-    }
-
-    impl MockLease {
-        fn try_reclaim(mut self) -> Option<Arc<MockPooled>> {
-            let pooled = self.pooled.take()?;
-            let mut st = pooled.state.lock().unwrap();
-            st.leases -= 1;
-            if st.leases == 0 && !st.taken {
-                st.taken = true;
-                drop(st);
-                pooled.resets.fetch_add(1, Ordering::Relaxed);
-                return Some(pooled);
-            }
-            None
-        }
-    }
-
-    #[test]
-    fn take_or_reclaim_prefers_free_without_touching_reusable_and_skips_shared_leases() {
-        let free_alloc = MockPooled::new(0, false);
-        let free = Mutex::new(vec![free_alloc.clone()]);
-        let idle = MockPooled::new(1, false);
-        let mut reusable = vec![MockLease { pooled: Some(idle.clone()) }];
-
-        // When `free` has an allocator, take it and leave `reusable` untouched for async reap.
-        let got: Arc<MockPooled> = take_or_reclaim(
-            || free.lock().unwrap().pop(),
-            &mut reusable,
-            MockLease::try_reclaim,
-            || -> Result<Arc<MockPooled>, ()> { panic!("must not create") },
-        )
-        .unwrap();
-        assert!(Arc::ptr_eq(&got, &free_alloc));
-        assert_eq!(reusable.len(), 1);
-        assert_eq!(idle.resets.load(Ordering::Relaxed), 0);
-
-        // When `free` is empty, skip still-taken/shared leases and directly reclaim the idle one.
-        let still_taken = MockPooled::new(1, true);
-        let shared = MockPooled::new(2, false);
-        let extra_idle = MockPooled::new(1, false);
-        let mut reusable = vec![
-            MockLease { pooled: Some(extra_idle.clone()) },
-            MockLease { pooled: Some(idle.clone()) },
-            MockLease { pooled: Some(shared.clone()) },
-            MockLease { pooled: Some(still_taken.clone()) },
-        ];
-        let got: Arc<MockPooled> = take_or_reclaim(
-            || free.lock().unwrap().pop(),
-            &mut reusable,
-            MockLease::try_reclaim,
-            || -> Result<Arc<MockPooled>, ()> { panic!("must not create") },
-        )
-        .unwrap();
-        assert!(Arc::ptr_eq(&got, &idle));
-        assert_eq!(idle.resets.load(Ordering::Relaxed), 1);
-        assert!(idle.state.lock().unwrap().taken);
-        assert_eq!(shared.state.lock().unwrap().leases, 1);
-        assert_eq!(still_taken.state.lock().unwrap().leases, 0);
-        // `extra_idle` was not touched and remains ready for async reap.
-        assert_eq!(reusable.len(), 1);
-        assert_eq!(extra_idle.resets.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn direct_reclaim_never_loses_allocator_to_concurrent_free_pool_takers() {
-        const ITERS: usize = 500;
-        let free: Arc<Mutex<Vec<Arc<MockPooled>>>> = Arc::new(Mutex::new(Vec::new()));
-        let done = Arc::new(AtomicBool::new(false));
-        let start = Arc::new(Barrier::new(3));
-        let created = AtomicUsize::new(0);
-        let stolen = Arc::new(AtomicUsize::new(0));
-
-        // Two contender threads aggressively drain `free` to expose any TOCTOU
-        // window if reclamation ever passed through `free`.
-        let mut contenders = Vec::new();
-        for _ in 0..2 {
-            let free = Arc::clone(&free);
-            let done = Arc::clone(&done);
-            let start = Arc::clone(&start);
-            let stolen = Arc::clone(&stolen);
-            contenders.push(std::thread::spawn(move || {
-                start.wait();
-                while !done.load(Ordering::Relaxed) {
-                    let popped = free.lock().unwrap().pop();
-                    if let Some(p) = popped {
-                        stolen.fetch_add(1, Ordering::Relaxed);
-                        // Return it on the next cycle so `free` stays contested.
-                        free.lock().unwrap().push(p);
-                    }
-                    std::thread::yield_now();
-                }
-            }));
-        }
-
-        start.wait();
-        for i in 0..ITERS {
-            // Seed `free` intermittently so contenders stay active and race with `pop_free`.
-            if i % 8 == 0 {
-                free.lock().unwrap().push(MockPooled::new(0, false));
-            }
-            let own_idle = MockPooled::new(1, false);
-            let extra_idle = MockPooled::new(1, false);
-            let mut reusable = vec![
-                MockLease { pooled: Some(extra_idle.clone()) },
-                MockLease { pooled: Some(own_idle.clone()) },
-            ];
-            let got: Arc<MockPooled> = take_or_reclaim(
-                || {
-                    let p = free.lock().unwrap().pop()?;
-                    p.state.lock().unwrap().taken = true;
-                    Some(p)
-                },
-                &mut reusable,
-                MockLease::try_reclaim,
-                || -> Result<Arc<MockPooled>, ()> {
-                    created.fetch_add(1, Ordering::Relaxed);
-                    Ok(MockPooled::new(0, true))
-                },
-            )
-            .unwrap();
-            assert!(got.state.lock().unwrap().taken);
-            assert_eq!(got.state.lock().unwrap().leases, 0);
-            // At most one finished lease is reclaimed inline; the other stays for async reap.
-            assert!(!reusable.is_empty());
-        }
-        done.store(true, Ordering::Relaxed);
-        for h in contenders {
-            h.join().unwrap();
-        }
-        assert_eq!(
-            created.load(Ordering::Relaxed),
-            0,
-            "direct reclaim must never fall back to creating a new allocator under FREE contention"
-        );
-    }
 }

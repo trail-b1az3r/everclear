@@ -5,7 +5,37 @@
 //! detached.
 //!
 //! Ported from LarpCity PR #5706 (`LARP_SUBMIT_AHEAD`, GPL-3.0-or-later) and
-//! adapted to our `Vec<Held>` / `WAITING` queue layout.
+//! adapted to VODKA's queue (`VecDeque<Held>`, `WAITING_LEN` mirror,
+//! `Releaser::Queue` pass accounting).
+//!
+//! What runs where:
+//! - On the title's thread, at `ExecuteCommandLists`: what touches the title's
+//!   lists (`crate::list::detach`, `detach_parts` from the first list cut at a
+//!   memory-value wait, and frame-generation's note of an upscaler dispatch).
+//!   The title may reset its lists immediately once the call returns: the
+//!   detached host sides (`crate::list::Detached`: its `HostList`, upload
+//!   memory and draw state) are owned by the queued call, exactly as with a
+//!   submission a waiting queue holds (`Held::Run`, "the title may reset the
+//!   list meanwhile").
+//! - On `larp-submit-ahead`, in the order of the title's calls across all
+//!   queues: submission preparation and host `ExecuteCommandLists`
+//!   (`crate::queue::Ahead::run`), plus any queue `Signal` or `Wait` made while
+//!   queued calls are still pending.
+//!
+//! Drain points ([`drain`]) where the title thread waits until every call
+//! queued so far has executed: `PresentX`, final queue `Release`, blocking
+//! `SetEventOnCompletion` with no event handle, and a null-queue
+//! `ExecuteCommandLists`. (Upstream also drains on queue `Suspend`; this tree
+//! has no queue suspend method, so there is no such drain point here.)
+//! Fences still signal when their flights land after the worker submits them,
+//! so title fence waits remain ordered.
+//!
+//! Lease lifetimes are thread-independent: [`keep_small`](crate::host)'s
+//! `(lease, list)` holds and `Deferred::copies_held` travel with the
+//! detached lists and are kept until the flight the worker's `execute_late`
+//! starts lands, whichever thread started it. `cardzones::frame()` runs on
+//! the title's present after the present drain, so no detached list can race
+//! it.
 //!
 //! Disabled automatically when `LARP_GPU_TIMING` is enabled (no late flights).
 //! Logs a periodic summary line alongside the frame line ([`line`]).
