@@ -232,7 +232,8 @@ adopt_compiler() {
         "$HOME"/.local/share/*/tools/d3dcompiler/d3dcompiler_47.dll \
         "${WINEPREFIX:-/nonexistent}/drive_c/windows/system32/d3dcompiler_47.dll" \
         "$HOME"/.local/share/*/prefix/drive_c/windows/system32/d3dcompiler_47.dll; do
-        [[ -n $candidate ]] && matches_hash "$candidate" "$compiler_sha" || continue
+        [[ -n $candidate ]] || continue
+        matches_hash "$candidate" "$compiler_sha" || continue
         cp -- "$candidate" "$compiler.part.$$" && ln -T -- "$compiler.part.$$" "$compiler" 2>/dev/null
         rm -f -- "$compiler.part.$$"
         if matches_hash "$compiler" "$compiler_sha"; then
