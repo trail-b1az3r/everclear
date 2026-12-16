@@ -506,7 +506,7 @@
       "if not exist \"target\\release\\shader-replace\" mkdir \"target\\release\\shader-replace\"",
       "xcopy \"target\\shader-replace\" \"target\\release\\shader-replace\" /E /I /Y >NUL",
       "xcopy \"third-party\\meshemu\" \"target\\release\" /E /I /Y >NUL",
-      "xcopy \"third-party\\\\meshemu\\\\meshemu\\\\tools\" \"target\\\\release\\\\tools\" /E /I /Y >NUL"
+      "xcopy \"third-party\\meshemu\\meshemu\\tools\" \"target\\release\\tools\" /E /I /Y >NUL"
     ],
     "exe": "target\\release\\vodka.exe",
     "launchArgs": "run \"{gameExe}\" --execute --console series-s",
@@ -603,7 +603,7 @@
       "if not exist \"target\\release\\shader-replace\" mkdir \"target\\release\\shader-replace\"",
       "xcopy \"target\\shader-replace\" \"target\\release\\shader-replace\" /E /I /Y >NUL",
       "xcopy \"third-party\\meshemu\" \"target\\release\" /E /I /Y >NUL",
-      "xcopy \"third-party\\\\meshemu\\\\meshemu\\\\tools\" \"target\\\\release\\\\tools\" /E /I /Y >NUL"
+      "xcopy \"third-party\\meshemu\\meshemu\\tools\" \"target\\release\\tools\" /E /I /Y >NUL"
     ],
     "exe": "target\\release\\vodka.exe",
     "launchArgs": "run \"{gameExe}\" --execute --console series-s",
