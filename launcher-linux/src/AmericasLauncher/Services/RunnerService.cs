@@ -648,6 +648,9 @@ public sealed class RunnerService
     }
 
     /// <summary>Runners that use the Stable / Experimental source channels (Vodka and VIctory-Bogdy).</summary>
+    /// <summary>Vodka and the forks that build the same program (vodka.exe): PascalVODKA and everclear.</summary>
+    public static bool IsVodkaFamily(string? id) => id is "vodka" or "pascalvodka" or "everclear";
+
     public static bool IsChannelRunner(RunnerProfile? p) => p?.Id is "vodka" or "victory-bogdy";
 
     /// <summary>
@@ -896,7 +899,7 @@ public sealed class RunnerService
         VodkaToolset? vodkaTools = null;
         foreach (var dependency in p.Dependencies)
         {
-            if (p.Id == "vodka" && dependency.Check == "vsbuildtools")
+            if (IsVodkaFamily(p.Id) && dependency.Check == "vsbuildtools")
             {
                 // An old C++ workload is installed, but it cannot compile libdeflate. Do not silently modify it.
                 if (!await _dependencies.IsInstalledAsync(dependency, ct)
@@ -962,7 +965,7 @@ public sealed class RunnerService
         var buildScript = Path.Combine(Path.GetTempPath(), "AmericasLauncher-build.cmd");
         // Vodka and VIctory-Bogdy both compile the same replacement HLSL shaders, which name a variable 'matrix'
         // (a reserved word in HLSL) and need a dxc that accepts -HV 2021.
-        var isVodka = p.Id is "vodka" or "victory-bogdy";
+        var isVodka = IsVodkaFamily(p.Id) || p.Id == "victory-bogdy";
         if (isVodka) VodkaShaderFix.Apply(dir, log);
         // Vodka's shader build needs a dxc that accepts -HV 2021. Name one for the build (unless DXC is already set).
         string? dxcLine = null;

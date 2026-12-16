@@ -79,19 +79,19 @@ public sealed class LaunchService
         options = merged;
 
         var env = LaunchOptionsService.ResolveEnv(options, runDir, gameFolder, gameExe, log);
-        if (p.Id == "vodka") ApplyVodkaResolution(env, resolution);
+        if (RunnerService.IsVodkaFamily(p.Id)) ApplyVodkaResolution(env, resolution);
         if (!env.ContainsKey("VICTORY_NO_WATCHDOG"))
             env["VICTORY_NO_WATCHDOG"] = "1";
         // Vodka: data and cache follow the folder chosen for its saves (LARP_DATA_DIR / LARP_CACHE_DIR).
-        if (p.Id == "vodka" && (Paths.IsPortable || !string.IsNullOrWhiteSpace(RunnerService.VodkaRoot)))
+        if (RunnerService.IsVodkaFamily(p.Id) && (Paths.IsPortable || !string.IsNullOrWhiteSpace(RunnerService.VodkaRoot)))
         {
             if (!env.ContainsKey("LARP_CACHE_DIR")) env["LARP_CACHE_DIR"] = Path.Combine(RunnerService.VodkaRootDirectory, "cache");
             if (!env.ContainsKey("LARP_DATA_DIR")) env["LARP_DATA_DIR"] = Path.Combine(RunnerService.VodkaRootDirectory, "data");
         }
-        if (p.Id == "vodka") UseLocalVodkaShaders(workDir, env, log);
+        if (RunnerService.IsVodkaFamily(p.Id)) UseLocalVodkaShaders(workDir, env, log);
         // Vodka: by itself it reads mods only from a mods folder beside vodka.exe (inside the build output). The
         // launcher's mods folder is given with LARP_MODS_DIR, so the mods survive a rebuild and the Mods page finds them.
-        if (p.Id == "vodka" && !env.ContainsKey("LARP_MODS_DIR"))
+        if (RunnerService.IsVodkaFamily(p.Id) && !env.ContainsKey("LARP_MODS_DIR"))
             env["LARP_MODS_DIR"] = RunnerService.VodkaModsDirectory;
         if ((Paths.IsPortable || !string.IsNullOrWhiteSpace(RunnerService.CustomCacheRoot)) && !env.ContainsKey("VICTORY_CACHE_DIR"))
             env["VICTORY_CACHE_DIR"] = RunnerService.PipelineCacheDir;

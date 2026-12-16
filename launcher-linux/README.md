@@ -18,4 +18,8 @@ dotnet run --project launcher-linux/src/AmericasLauncher.Linux
 bash launcher-linux/packaging/linux/build.sh 1.0.0   # tar.gz and AppImage in launcher-linux/dist
 ```
 
+Both get the Vodka runner's features: the Vodka console (Series S/X) and resolution buttons, the Runtime page
+(SHA-256-checked downloads into their own folder), the local shader folder, the data/cache/mods folders and the shader
+fix before a build (`RunnerService.IsVodkaFamily`).
+
 Not compiled or run in this repository's CI yet. For the VODKA-native Tauri launcher see `launcher/`.

@@ -33,6 +33,8 @@ public partial class MainWindow
         new("amd", "Larp-AMD", () => CnfAmdFolder, Path.Combine("bin", "larp.exe"), "bin"),
         new("gimzzy", "Gimzzy", () => CnfGimzzyFolder, Path.Combine("bin", "launch.ps1"), "bin"),
         new("vodka", "Vodka", () => { var p = RuntimeVodkaProfile(); return p == null ? null : VodkaOutputDir(p); }, "vodka.exe", ""),
+        new("pascalvodka", "PascalVODKA", () => { var p = _profiles.FirstOrDefault(x => x.Id == "pascalvodka") ?? _launchProfiles.FirstOrDefault(x => x.Id == "pascalvodka"); return p == null ? null : VodkaOutputDir(p); }, "vodka.exe", ""),
+        new("everclear", "everclear", () => { var p = _profiles.FirstOrDefault(x => x.Id == "everclear") ?? _launchProfiles.FirstOrDefault(x => x.Id == "everclear"); return p == null ? null : VodkaOutputDir(p); }, "vodka.exe", ""),
         new("minixs", "MiniXS", () => MiniXsService.Dir, "MiniXS.exe", ""),
     ];
 
@@ -66,7 +68,7 @@ public partial class MainWindow
             {
                 var root = string.IsNullOrEmpty(runner.RootInFolder) ? folder! : Path.Combine(folder!, runner.RootInFolder);
                 // Vodka: every file is checked against its SHA-256. The other runners: only that the file is there.
-                result = runner.Id == "vodka" ? await RuntimeCheck.VerifyAsync(set, root) : PresenceResult(set, root);
+                result = RunnerService.IsVodkaFamily(runner.Id) ? await RuntimeCheck.VerifyAsync(set, root) : PresenceResult(set, root);
                 var complete = result.Components.Count(c => c.Ok == c.Total);
                 (state, badge) = complete == result.Components.Count && complete > 0 ? ("green", $"All {complete} components")
                     : complete == 0 ? ("yellow", "No runtime")
@@ -148,14 +150,14 @@ public partial class MainWindow
                 bool done = c.Ok == c.Total;
                 var mark = new TextBlock { Text = done ? "✓" : "✗", FontSize = 13, FontWeight = FontWeights.Bold, Foreground = ThemeBrushes.Get(done ? "Status.Success" : "Status.Attention") };
                 line.Children.Add(mark);
-                var label = runner.Id == "vodka" || !RuntimeLabels.TryGetValue(c.Name, out var l) ? c.Name : l;
+                var label = RunnerService.IsVodkaFamily(runner.Id) || !RuntimeLabels.TryGetValue(c.Name, out var l) ? c.Name : l;
                 var name = new TextBlock { Text = $"{label}  ({c.Ok}/{c.Total} files)", FontSize = 13, Foreground = ThemeBrushes.Get("Text.Body"), VerticalAlignment = VerticalAlignment.Center };
                 Grid.SetColumn(name, 1);
                 line.Children.Add(name);
                 if (!done)
                 {
                     var install = new Button { Content = "Install", Style = (Style)FindResource("SecondaryButton"), Padding = new Thickness(12, 3, 12, 4), FontSize = 12 };
-                    install.ToolTip = "Download " + c.Name + " with the Vodka runtime script and put it in " + (runner.Id == "vodka" ? "the Vodka folder" : "the bin folder");
+                    install.ToolTip = "Download " + c.Name + " with the Vodka runtime script and put it in " + (RunnerService.IsVodkaFamily(runner.Id) ? "the runner folder" : "the bin folder");
                     var component = c.Name;
                     install.Click += async (_, _) =>
                     {
@@ -210,6 +212,8 @@ public partial class MainWindow
 
         if (runner.Id == "vodka")
             return await DownloadVodkaRuntimesAsync(profile, new[] { component }, show);
+        if (RunnerService.IsVodkaFamily(runner.Id))
+            return await DownloadVodkaRuntimesAsync(profile, new[] { component }, show, folder);
 
         if (!TryRuntimeSet(runner.Id, RuntimeCheck.Manifest(), out var set)) { show("No runtime list for this runner."); return false; }
         var root = Path.Combine(folder, runner.RootInFolder);
@@ -259,7 +263,7 @@ public partial class MainWindow
     /// </summary>
     private static bool TryRuntimeSet(string runnerId, Dictionary<string, RuntimeCheck.RuntimeSet> manifest, out RuntimeCheck.RuntimeSet set)
     {
-        if (runnerId == "vodka") return manifest.TryGetValue("vodka", out set!);
+        if (RunnerService.IsVodkaFamily(runnerId)) return manifest.TryGetValue("vodka", out set!);
         if (runnerId == "minixs")
         {
             // MiniXS: the components of its own list (the same files as the MiniXS runtime dialog).
@@ -330,7 +334,8 @@ public partial class MainWindow
 
     // Vodka sits in _launchProfiles when it is not in the runner list (same fallback as MainWindow.CNF.cs).
     private RunnerProfile? RuntimeVodkaProfile() =>
-        _profiles.FirstOrDefault(IsVodka) ?? _launchProfiles.FirstOrDefault(IsVodka);
+        _profiles.FirstOrDefault(p => p.Id == "vodka") ?? _launchProfiles.FirstOrDefault(p => p.Id == "vodka")
+        ?? _profiles.FirstOrDefault(IsVodka) ?? _launchProfiles.FirstOrDefault(IsVodka);
 
     private static string RuntimeSummary(int ok, int total) => $"{ok} of {total}";
 

@@ -35,7 +35,7 @@ public partial class MainWindow
         new("XeSS", "Intel XeSS SDK 3.0.2", "xess/libxess.dll"),
     ];
 
-    private static bool IsVodka(RunnerProfile? profile) => profile?.Id == "vodka";
+    private static bool IsVodka(RunnerProfile? profile) => RunnerService.IsVodkaFamily(profile?.Id);
 
     /// <summary>
     /// The Install / Update source, Build and Runtime buttons. Vodka gets its own labels; other runners keep
