@@ -147,14 +147,63 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str, miss: b
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
 /// shader folder that way. Stage the same files beside other Cargo builds.
+/// The profile folder (where `vodka.exe` is written) from `OUT_DIR`: older Cargo
+/// uses `<profile>/build/larp-<hash>/out`, newer `<profile>/build/larp/<hash>/out`.
+fn profile_dir() -> Option<PathBuf> {
+    let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR")?);
+    [2, 3]
+        .into_iter()
+        .filter_map(|n| cargo_out.ancestors().nth(n))
+        .find(|p| p.ends_with("build"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
+/// Copies `from` to `to` unless `to` already exists, so edits a player made to the
+/// skip lists or the ambient file survive a rebuild.
+fn copy_missing(from: &Path, to: &Path) {
+    if to.exists() || !from.is_file() {
+        return;
+    }
+    if let Some(parent) = to.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::copy(from, to) {
+        println!("cargo:warning=Could not copy {} to {}: {e}", from.display(), to.display());
+    }
+}
+
+fn copy_tree_missing(from: &Path, to: &Path) {
+    let Ok(entries) = std::fs::read_dir(from) else { return };
+    for entry in entries.flatten() {
+        let (src, dst) = (entry.path(), to.join(entry.file_name()));
+        if src.is_dir() {
+            copy_tree_missing(&src, &dst);
+        } else {
+            copy_missing(&src, &dst);
+        }
+    }
+}
+
+/// The Pascal (GTX 10) files the layer needs beside `vodka.exe`: the meshemu proxy
+/// `d3d12.dll`, its `meshemu/` folder, the converter in `tools/` and `ambient-live.txt`.
+/// Without them a build run by a launcher that only compiles loads no proxy.
+fn stage_pascal_files(bin: &Path) {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let pack = repo.join("third-party").join("meshemu");
+    println!("cargo:rerun-if-changed={}", pack.display());
+    copy_missing(&pack.join("d3d12.dll"), &bin.join("d3d12.dll"));
+    copy_tree_missing(&pack.join("meshemu"), &bin.join("meshemu"));
+    copy_tree_missing(&pack.join("meshemu").join("tools"), &bin.join("tools"));
+    copy_missing(&repo.join("ambient-live.txt"), &bin.join("ambient-live.txt"));
+}
+
 fn stage_replacements(out: &Path, built: &[PathBuf]) {
-    let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
-    // <profile>/build/larp-<hash>/out
-    let Some(bin) = cargo_out.ancestors().nth(2)
-        .filter(|p| p.ends_with("build")).and_then(Path::parent) else {
-        println!("cargo:warning=Cannot locate the profile folder from {}", cargo_out.display());
+    let Some(bin) = profile_dir() else {
+        println!("cargo:warning=Cannot locate the profile folder from {}", std::env::var("OUT_DIR").unwrap_or_default());
         return;
     };
+    stage_pascal_files(&bin);
     if bin.ancestors().nth(2) == out.parent() {
         return;
     }

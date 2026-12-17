@@ -87,6 +87,12 @@ def payload(root: Path) -> dict[str, Path]:
         for path in sorted((root / "meshemu").rglob("*")):
             if not path.is_dir():
                 files[path.relative_to(root).as_posix()] = checked(path)
+        # The proxy looks for its converter in a `tools/` folder beside d3d12.dll.
+        tools = root / "tools" if (root / "tools").is_dir() else root / "meshemu" / "tools"
+        if tools.is_dir():
+            for path in sorted(tools.rglob("*")):
+                if not path.is_dir():
+                    files["tools/" + path.relative_to(tools).as_posix()] = checked(path)
     if (root / "ambient-live.txt").exists():
         files["ambient-live.txt"] = checked(root / "ambient-live.txt")
     return files

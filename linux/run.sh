@@ -140,6 +140,8 @@ fi
 # draws and forwards to the prefix's vkd3d-proton, so it loads before it.
 if [[ -f $bin/d3d12.dll && -d $bin/meshemu ]]; then
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3d12=n,b"
+    [[ -f $bin/tools/meshemu-conv.exe ]] ||
+        printf 'VODKA: %s/tools/meshemu-conv.exe is missing; the mesh proxy cannot convert pipelines and the game may crash. Copy meshemu/tools to tools/ beside d3d12.dll.\n' "$bin" >&2
     # DXVK reports NVIDIA cards as AMD unless told not to; the layer reads PCI ids.
     export DXVK_CONFIG=${DXVK_CONFIG-"dxgi.hideNvidiaGpu = False"}
     export LARP_AMBIENT=${LARP_AMBIENT-0.8} LARP_AMBIENT_ASIDE=${LARP_AMBIENT_ASIDE-1}

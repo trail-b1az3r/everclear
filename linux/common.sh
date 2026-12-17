@@ -189,7 +189,7 @@ preflight() {
         [[ -f $dxil && -s $dxil ]] || die "Missing or empty compiled shaders in $shaders. Extract the full ZIP."
     done
     runner_paths
-    if ! matches_hash "$compiler" "$compiler_sha"; then
+    if ! adopt_compiler && ! matches_hash "$compiler" "$compiler_sha"; then
         [[ ! -e $compiler && ! -L $compiler ]] || die "Unexpected compiler at $compiler. Use a clean VODKA folder."
         matches_hash "$WINEPREFIX/drive_c/windows/system32/d3dcompiler_47.dll" "$compiler_sha" ||
             matches_hash "$WINEPREFIX/pfx/drive_c/windows/system32/d3dcompiler_47.dll" "$compiler_sha" ||
@@ -219,4 +219,27 @@ everclear_proton_env() {
     # DXVK's DXGI shows an NVIDIA card as AMD unless told otherwise; the layer
     # checks for a GTX 1080 / 1080 Ti by its ids (and its name as a fallback).
     export DXVK_CONFIG="${DXVK_CONFIG:+$DXVK_CONFIG; }dxgi.hideNvidiaGpu = False"
+}
+
+# Installs a hash-verified d3dcompiler_47.dll that is already on the machine (the one in
+# $EVERCLEAR_D3DCOMPILER, a launcher's tools folder or a prefix) beside the runtime, so
+# nothing has to be downloaded. Returns 0 when $compiler is then present and verified.
+adopt_compiler() {
+    local candidate
+    matches_hash "$compiler" "$compiler_sha" && return 0
+    [[ ! -e $compiler && ! -L $compiler ]] || return 1
+    for candidate in "${EVERCLEAR_D3DCOMPILER:-}" \
+        "$HOME"/.local/share/*/tools/d3dcompiler/d3dcompiler_47.dll \
+        "${WINEPREFIX:-/nonexistent}/drive_c/windows/system32/d3dcompiler_47.dll" \
+        "$HOME"/.local/share/*/prefix/drive_c/windows/system32/d3dcompiler_47.dll; do
+        [[ -n $candidate ]] || continue
+        matches_hash "$candidate" "$compiler_sha" || continue
+        cp -- "$candidate" "$compiler.part.$$" && ln -T -- "$compiler.part.$$" "$compiler" 2>/dev/null
+        rm -f -- "$compiler.part.$$"
+        if matches_hash "$compiler" "$compiler_sha"; then
+            printf 'Using the verified shader compiler from %s\n' "$candidate" >&2
+            return 0
+        fi
+    done
+    return 1
 }

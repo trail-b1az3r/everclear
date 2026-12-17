@@ -33,6 +33,10 @@ if matches_hash "$compiler" "$compiler_sha"; then
     echo 'The verified shader compiler is already present.'
     exit 0
 fi
+if adopt_compiler; then
+    echo 'The verified shader compiler is already present.'
+    exit 0
+fi
 [[ ! -e $compiler && ! -L $compiler ]] || die "Refusing to replace $compiler. Use a clean VODKA folder."
 for tool in curl cabextract sha256sum; do
     command -v "$tool" >/dev/null || die "Install $tool to set up the Microsoft shader compiler."
@@ -44,7 +48,9 @@ url=https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f
 member=fil3585cb2ea5db13cc0838f8d06b5c9679
 temp=$(mktemp -d -- "$bin/.vodka-compiler.XXXXXXXX")
 trap 'rm -rf -- "$temp"' EXIT
-curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 2 -o "$temp/sdk.cab" "$url"
+# A stalled transfer is abandoned and resumed instead of waiting forever.
+curl -q --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 --speed-limit 10240 --speed-time 45 \
+    --retry 6 --retry-all-errors -C - -o "$temp/sdk.cab" "$url"
 matches_hash "$temp/sdk.cab" d951f1eefc051643ed28a0ba8bee804097bb9d6e7ee309d5c1be04f8272c0486 ||
     die 'Microsoft SDK cabinet checksum mismatch. Nothing installed.'
 cabextract -q -L -F "$member" -d "$temp" "$temp/sdk.cab"
